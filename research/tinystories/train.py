@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 # A vocabulary variant keeps its tokenizer and token bins together.
 DATA = ROOT / "data" / "tinystories"
+# ESP32AI_DATA points at another corpus prepared the same way (e.g. sprites).
+DATA = Path(os.environ.get("ESP32AI_DATA", DATA))
 RUNS = str(ROOT / "runs")
 
 
@@ -25,6 +27,9 @@ def variant_dir(vocab_size):
 
 
 def get_device():
+    # ESP32AI_DEVICE=cpu: train on the CPU while the GPU is busy with another run.
+    if os.environ.get("ESP32AI_DEVICE"):
+        return os.environ["ESP32AI_DEVICE"]
     if torch.backends.mps.is_available():
         return "mps"
     if torch.cuda.is_available():
@@ -44,9 +49,22 @@ class Batcher:
         # different data order. Validation keeps a fixed stream so every arm is
         # scored on identical batches.
         self.rng = np.random.default_rng(1234 if split == "val" else seed)
+        # ESP32AI_ALIGN_EOT=<end-of-document id>: start every training window at the start
+        # of a document (a sprite), as generation on the device does, instead of at a
+        # random offset. Validation stays at random offsets so its loss is comparable.
+        self.starts = None
+        eot = os.environ.get("ESP32AI_ALIGN_EOT")
+        if eot is not None and split == "train":
+            s = np.flatnonzero(np.asarray(self.data) == int(eot)) + 1
+            s = np.concatenate([[0], s])
+            self.starts = s[s < len(self.data) - self.sl - 1]
+            print(f"aligned windows: {len(self.starts):,} document starts")
 
     def __call__(self):
-        ix = self.rng.integers(0, len(self.data) - self.sl - 1, self.bs)
+        if self.starts is not None:
+            ix = self.starts[self.rng.integers(0, len(self.starts), self.bs)]
+        else:
+            ix = self.rng.integers(0, len(self.data) - self.sl - 1, self.bs)
         x = np.stack([self.data[i : i + self.sl] for i in ix]).astype(np.int64)
         y = np.stack([self.data[i + 1 : i + 1 + self.sl] for i in ix]).astype(np.int64)
         return torch.from_numpy(x).to(self.device), torch.from_numpy(y).to(self.device)
@@ -119,6 +137,16 @@ def main():
     base = Config(seq_len=args.seq_len, ple_dim=args.ple_dim, vocab_size=args.vocab,
                   d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads)
     model = make_model(args.arm, args.target_core, base, fixed_ffn=args.fixed_ffn).to(device)
+    # ESP32AI_INIT=<checkpoint.pt>: fine-tune, starting from a trained model's weights.
+    # The arguments must describe the same model shape.
+    init = os.environ.get("ESP32AI_INIT")
+    if init:
+        ck0 = torch.load(init, map_location=device, weights_only=False)
+        if ck0["cfg"] != model.cfg.__dict__:
+            raise SystemExit(f"{init} has a different model shape:\n{ck0['cfg']}\n"
+                             f"{model.cfg.__dict__}")
+        model.load_state_dict(ck0["state"])
+        print(f"starting from {init}")
     budget = model.param_budget()
     cfg = model.cfg
 
