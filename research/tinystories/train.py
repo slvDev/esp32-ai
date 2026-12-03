@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 # A vocabulary variant keeps its tokenizer and token bins together.
 DATA = ROOT / "data" / "tinystories"
-# ESP32AI_DATA points at another corpus prepared the same way (e.g. sprites).
+# ESP32AI_DATA points at another corpus prepared the same way (e.g. recipes).
 DATA = Path(os.environ.get("ESP32AI_DATA", DATA))
 RUNS = str(ROOT / "runs")
 
@@ -27,7 +27,8 @@ def variant_dir(vocab_size):
 
 
 def get_device():
-    # ESP32AI_DEVICE=cpu: train on the CPU while the GPU is busy with another run.
+    # ESP32AI_DEVICE=cpu: train a small model on the CPU while the GPU is busy with
+    # another run (two GPU jobs at once can exhaust memory on a 16 GB Mac).
     if os.environ.get("ESP32AI_DEVICE"):
         return os.environ["ESP32AI_DEVICE"]
     if torch.backends.mps.is_available():
@@ -50,8 +51,8 @@ class Batcher:
         # scored on identical batches.
         self.rng = np.random.default_rng(1234 if split == "val" else seed)
         # ESP32AI_ALIGN_EOT=<end-of-document id>: start every training window at the start
-        # of a document (a sprite), as generation on the device does, instead of at a
-        # random offset. Validation stays at random offsets so its loss is comparable.
+        # of a document, as generation on the device does, instead of at a random offset.
+        # Validation stays at random offsets so its loss is comparable across runs.
         self.starts = None
         eot = os.environ.get("ESP32AI_ALIGN_EOT")
         if eot is not None and split == "train":
@@ -77,6 +78,187 @@ def evaluate(model, batcher, iters):
     losses = [model(*batcher())[1].item() for _ in range(iters)]
     model.train()
     return sum(losses) / len(losses)
+
+
+# Unlikelihood training (Welleck et al. 2019), restricted to recipe ingredient lists.
+# ESP32AI_UL=<weight> turns it on. At every position inside an ingredient list, the model
+# is penalised for probability it gives to ingredient words already listed above in the
+# same list, so it learns not to copy an earlier line. Units, numbers and common
+# describing words are left out because real lists repeat those all the time.
+UL_STOP = set("""cup cups teaspoon teaspoons tablespoon tablespoons tsp tbsp can cans
+package packages packet packets jar jars bottle and the for with into from about each
+needed taste optional plus divided pieces piece chopped diced sliced minced fresh finely
+large small medium whole ground dried green red white black yellow sweet hot cold warm
+grated shredded melted softened beaten peeled crushed thinly coarsely roughly lightly
+room temperature stick sticks pinch dash clove cloves slices slice bunch head heads
+litre litres drained rinsed packed firmly extra cut halved quartered trimmed cubed
+boneless skinless frozen thawed cooked uncooked raw low fat free reduced salted
+unsalted light dark plain good quality more serve serving garnish""".split())
+
+
+def ul_setup(tok_path, vocab, device):
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(str(tok_path))
+    content = torch.zeros(vocab, dtype=torch.bool)
+    for i in range(vocab):
+        w = tok.decode([i]).strip().lower()
+        content[i] = len(w) >= 3 and w.isalpha() and w not in UL_STOP
+    ing, met = tok.token_to_id("Ingredients"), tok.token_to_id("Method")
+    print(f"unlikelihood: {int(content.sum()):,} ingredient-word tokens, "
+          f"markers {ing}/{met}")
+    return content.to(device), ing, met
+
+
+def ul_loss(logits, x, y, content, ing, met):
+    """Same penalty as ul_loss_full, without a (B, T, vocab) table: each position only
+    looks back at the earlier tokens of its own list, a (B, T, T) gather."""
+    B, T, V = logits.shape
+    idx = torch.arange(T, device=x.device)
+    pos = idx.expand(B, T)
+    neg = torch.full_like(pos, -1)
+    ing_pos = torch.where(x == ing, pos, neg).cummax(1).values
+    met_pos = torch.where(x == met, pos, neg).cummax(1).values
+    region = ing_pos > met_pos
+    s = idx.view(1, 1, T)
+    # Earlier token s is in position t's list: after its Ingredients marker, up to t.
+    in_list = (s <= idx.view(1, T, 1)) & (s > ing_pos[..., None])
+    # Count each word once: s is the first time x[s] appears in its list.
+    same = x[:, :, None] == x[:, None, :]                      # (B, s, s')
+    earlier = (s < idx.view(1, T, 1)) & (s > ing_pos[..., None])
+    first = ~(same & earlier).any(-1)                          # (B, s)
+    cand = in_list & (content[x] & first)[:, None, :] & region[..., None]
+    cand &= x[:, None, :] != y[..., None]                      # never the true next token
+    p = torch.softmax(logits.float(), -1).gather(2, x[:, None, :].expand(B, T, T))
+    pen = -(torch.log1p(-p.clamp(max=1 - 1e-5)) * cand).sum()
+    return pen / region.sum().clamp(min=1)
+
+
+def ul_loss_full(logits, x, y, content, ing, met):
+    B, T, V = logits.shape
+    idx = torch.arange(T, device=x.device).expand(B, T)
+    neg = torch.full_like(idx, -1)
+    ing_pos = torch.where(x == ing, idx, neg).cummax(1).values
+    met_pos = torch.where(x == met, idx, neg).cummax(1).values
+    region = ing_pos > met_pos  # inside an ingredient list, predicting its next token
+    # Running count of each ingredient word seen so far, minus the count before this
+    # list began, gives the words already listed in this list.
+    seen = torch.zeros(B, T, V, device=x.device)
+    seen.scatter_(2, x[..., None], content[x][..., None].float())
+    seen = seen.cumsum(1)
+    start = ing_pos.clamp(min=0)[..., None].expand(B, T, V)
+    cand = (seen - seen.gather(1, start)) > 0
+    cand &= region[..., None]
+    cand.scatter_(2, y[..., None], False)  # never penalise the true next token
+    p = torch.softmax(logits.float(), -1)
+    pen = -(torch.log1p(-p.clamp(max=1 - 1e-5)) * cand).sum()
+    return pen / region.sum().clamp(min=1)
+
+
+# ESP32AI_UL_METHOD=<weight>: the same idea for the method. At every position inside a
+# method, penalise probability given to ingredient words this recipe's list never
+# mentions, so the method sticks to its own ingredients. Words are grouped by stem, so
+# "onions" in the list allows "onion" in the method.
+METHOD_WORDS = """onion cheese butter garlic sugar egg milk flour potato tomato capsicum
+parsley vinegar rice mushroom mustard bacon mayonnaise banana bean carrot celery chicken
+basil cinnamon ginger paprika oregano prawn honey coriander wine margarine thyme vanilla
+sausage cumin ham breadcrumb steak chocolate bread spinach lemon noodle nutmeg pea cornflour
+corn yoghurt yogurt rosemary walnut lettuce pumpkin cocoa chilli chili cabbage beef almond
+chive pecan oat tortilla salmon dill coconut zucchini raisin shallot avocado tuna cucumber
+spaghetti sage apple lime broccoli peanut pineapple coffee tarragon pork leek buttermilk mint
+lamb cauliflower eggplant kumara macaroni""".split()
+
+
+def method_setup(tok_path, vocab, device):
+    from tokenizers import Tokenizer
+    global METHOD_WORDS
+    # ESP32AI_METHOD_WORDS=<file>: a longer word list (one or more words per line, #
+    # comments), shared with the pick test so both judge strays by the same words.
+    path = os.environ.get("ESP32AI_METHOD_WORDS")
+    if path:
+        METHOD_WORDS = sorted({w for line in open(path) if not line.startswith("#")
+                               for w in line.split()})
+    tok = Tokenizer.from_file(str(tok_path))
+    stem_id = {w: i for i, w in enumerate(METHOD_WORDS)}
+    stem_of = torch.full((vocab,), -1, dtype=torch.long)
+    for i in range(vocab):
+        w = tok.decode([i]).strip().lower()
+        # noodles -> noodle, berries -> berry, tomatoes -> tomato, peas -> pea
+        for s in (w, w[:-3] + "y" if w.endswith("ies") else None,
+                  w[:-2] if w.endswith("es") else None, w[:-1] if w.endswith("s") else None):
+            if s in stem_id:
+                stem_of[i] = stem_id[s]
+                break
+    toks = (stem_of >= 0).nonzero().flatten()
+    eot = tok.token_to_id("<|endoftext|>")
+    print(f"method unlikelihood: {len(toks)} tokens for {len(METHOD_WORDS)} ingredient words")
+    return stem_of.to(device), toks.to(device), eot
+
+
+def method_loss(logits, x, y, stem_of, toks, eot, ing, met):
+    B, T, V = logits.shape
+    S = len(METHOD_WORDS)
+    idx = torch.arange(T, device=x.device).expand(B, T)
+    neg = torch.full_like(idx, -1)
+    ing_pos = torch.where(x == ing, idx, neg).cummax(1).values
+    met_pos = torch.where(x == met, idx, neg).cummax(1).values
+    eot_pos = torch.where(x == eot, idx, neg).cummax(1).values
+    # In a method whose ingredient list is inside this window.
+    region = (met_pos > ing_pos) & (ing_pos > eot_pos) & (ing_pos >= 0)
+    st = stem_of[x]
+    seen = torch.zeros(B, T, S + 1, device=x.device)
+    seen.scatter_(2, (st.clamp(min=-1) + 1)[..., None], 1.0)  # slot 0 is "no stem"
+    seen = seen.cumsum(1)
+    g = lambda pos: seen.gather(1, pos.clamp(min=0)[..., None].expand(B, T, S + 1))
+    listed = (g(met_pos) - g(ing_pos))[..., 1:] > 0          # stems in this recipe's list
+    cand = ~listed.gather(2, stem_of[toks].expand(B, T, -1))  # (B, T, K) not listed
+    cand &= region[..., None]
+    cand &= toks.view(1, 1, -1) != y[..., None]               # never the true next token
+    p = torch.softmax(logits.float(), -1)[..., toks]
+    pen = -(torch.log1p(-p.clamp(max=1 - 1e-5)) * cand).sum()
+    return pen / region.sum().clamp(min=1)
+
+
+# ESP32AI_UL_LIST=<weight>: lists inside method steps. Right after a comma, "and" or
+# "or" in a method (where a new list item starts), penalise ingredient words already
+# used earlier in the same sentence, so "salt, allspice, and allspice" is unlikely.
+# "caster sugar, brown sugar" is untouched: "brown" is a new word.
+def list_setup(tok_path, vocab, device):
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(str(tok_path))
+    sep = torch.zeros(vocab, dtype=torch.bool)
+    bound = torch.zeros(vocab, dtype=torch.bool)
+    for i in range(vocab):
+        raw = tok.decode([i])
+        sep[i] = raw.strip().lower() in (",", "and", "or", "&")
+        bound[i] = any(c in raw for c in ".\n!?;:")
+    eot = tok.token_to_id("<|endoftext|>")
+    print(f"list unlikelihood: {int(sep.sum())} separator tokens, {int(bound.sum())} "
+          f"sentence-end tokens")
+    return sep.to(device), bound.to(device), eot
+
+
+def list_loss(logits, x, y, sep, bound, eot, content, ing, met):
+    B, T, V = logits.shape
+    idx = torch.arange(T, device=x.device)
+    pos = idx.expand(B, T)
+    neg = torch.full_like(pos, -1)
+    ing_pos = torch.where(x == ing, pos, neg).cummax(1).values
+    met_pos = torch.where(x == met, pos, neg).cummax(1).values
+    eot_pos = torch.where(x == eot, pos, neg).cummax(1).values
+    bnd_pos = torch.where(bound[x], pos, neg).cummax(1).values
+    in_method = (met_pos > ing_pos) & (met_pos > eot_pos)
+    active = in_method & sep[x]                    # predicting the first word of a new item
+    start = torch.maximum(bnd_pos, met_pos)        # this sentence began after start
+    s = idx.view(1, 1, T)
+    in_sent = (s <= idx.view(1, T, 1)) & (s > start[..., None])
+    same = x[:, :, None] == x[:, None, :]
+    earlier = (s < idx.view(1, T, 1)) & (s > start[..., None])
+    first = ~(same & earlier).any(-1)
+    cand = in_sent & (content[x] & first)[:, None, :] & active[..., None]
+    cand &= x[:, None, :] != y[..., None]
+    p = torch.softmax(logits.float(), -1).gather(2, x[:, None, :].expand(B, T, T))
+    pen = -(torch.log1p(-p.clamp(max=1 - 1e-5)) * cand).sum()
+    return pen / active.sum().clamp(min=1)
 
 
 def lr_at(step, total, peak, warmup):
@@ -137,8 +319,8 @@ def main():
     base = Config(seq_len=args.seq_len, ple_dim=args.ple_dim, vocab_size=args.vocab,
                   d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads)
     model = make_model(args.arm, args.target_core, base, fixed_ffn=args.fixed_ffn).to(device)
-    # ESP32AI_INIT=<checkpoint.pt>: fine-tune, starting from a trained model's weights.
-    # The arguments must describe the same model shape.
+    # ESP32AI_INIT=<checkpoint.pt>: fine-tune, starting from a trained model's weights
+    # instead of random ones. The arguments must describe the same model shape.
     init = os.environ.get("ESP32AI_INIT")
     if init:
         ck0 = torch.load(init, map_location=device, weights_only=False)
@@ -164,6 +346,13 @@ def main():
                       seed=args.seed)
     val_b = Batcher("val", args.batch_size, args.seq_len, device, dataset)
 
+    ul_w = float(os.environ.get("ESP32AI_UL", "0"))
+    um_w = float(os.environ.get("ESP32AI_UL_METHOD", "0"))
+    ls_w = float(os.environ.get("ESP32AI_UL_LIST", "0"))
+    ul_args = ul_setup(tok_path, args.vocab, device) if ul_w or um_w or ls_w else None
+    ls_args = list_setup(tok_path, args.vocab, device) if ls_w else None
+    um_args = method_setup(tok_path, args.vocab, device) if um_w else None
+
     name = f"{args.arm}{'-' + args.tag if args.tag else ''}-s{args.seed}"
     history, best = [], float("inf")
     t0 = time.time()
@@ -173,7 +362,14 @@ def main():
         for g in opt.param_groups:
             g["lr"] = lr
         x, y = train_b()
-        _, loss = model(x, y)
+        logits, loss = model(x, y)
+        if ul_w:
+            ul = ul_loss(logits, x, y, *ul_args)
+            loss = loss + ul_w * ul
+        if um_w:
+            loss = loss + um_w * method_loss(logits, x, y, *um_args, *ul_args[1:])
+        if ls_w:
+            loss = loss + ls_w * list_loss(logits, x, y, *ls_args, *ul_args)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
