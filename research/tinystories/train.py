@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 
 import numpy as np
@@ -107,6 +108,238 @@ def ul_setup(tok_path, vocab, device):
     print(f"unlikelihood: {int(content.sum()):,} ingredient-word tokens, "
           f"markers {ing}/{met}")
     return content.to(device), ing, met
+
+
+# ESP32AI_UL_LINES=<weight>: whole ingredient names, for lists that legitimately repeat
+# words ("lemon juice" and "lemon twist"). In an ingredient list, while a line's name is
+# being written, penalise the token that would continue it into the name of an earlier line
+# ("lemon" then " juice" when lemon juice is listed), or end it as a copy (a newline after
+# a complete earlier name). A new line may start with a one-token name only if no earlier
+# line is exactly that name. The amount at the start of a line ("30 ml", "2 dashes") is
+# not part of the name.
+LINES_QTY = {"ml", "tsp", "tbsp", "dash", "dashes", "splash", "splashes", "drop", "drops", "of", "x"}
+# First words that real lists often start two lines with (lemon juice, lemon twist; white
+# rum, white creme de cacao). Any other first word of an earlier line is penalised at the
+# start of a new name.
+LINES_REPEATABLE = set("""lemon lime orange grapefruit pineapple mint apple cherry chocolate
+coconut peach ginger raspberry strawberry cucumber coffee white dark dry sweet fresh chilled
+creme maraschino sugar soda blood green red pink black vanilla cranberry passionfruit
+blackberry blueberry banana mango cinnamon nutmeg salt cracked crushed ice egg extra
+large small""".split())
+
+
+def lines_setup(tok_path, vocab):
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(str(tok_path))
+    qty = [False] * vocab
+    rep = [""] * vocab   # each token's text, to find a name's first word
+    nl = set()
+    for i in range(vocab):
+        w = tok.decode([i])
+        qty[i] = bool(re.fullmatch(r"\s*[\d./]*\s*", w)) or w.strip().lower() in LINES_QTY
+        rep[i] = w
+        if "\n" in w:
+            nl.add(i)
+    ids = dict(ing=tok.token_to_id("Ingredients"), met=tok.token_to_id("Method"),
+               dash=tok.token_to_id("-"), eot=tok.token_to_id("<|endoftext|>"),
+               newline=tok.encode("\n").ids[0], title=tok.token_to_id("Title"))
+    print(f"line unlikelihood: markers {ids}")
+    return qty, rep, nl, ids
+
+
+def lines_loss(logits, x, y, qty, rep, nl, ids):
+    xs, ys = x.tolist(), y.tolist()
+    bs, ts, toks = [], [], []
+    for b, (row, gold) in enumerate(zip(xs, ys)):
+        in_ing, names, cur, in_name = False, [], None, False
+        for t, tok in enumerate(row):
+            if tok == ids["eot"] or tok == ids["met"] or tok == ids["title"]:
+                in_ing, cur = False, None
+            elif tok == ids["ing"]:
+                in_ing, names, cur = True, [], None
+            elif in_ing:
+                if tok == ids["dash"] and cur is None:
+                    cur, in_name = [], False
+                elif tok in nl:
+                    if cur:
+                        # Whether the name's first word is one real lists start two lines with.
+                        word = rep[cur[0]]
+                        for k in cur[1:]:
+                            if rep[k].startswith(" "):
+                                break
+                            word += rep[k]
+                        names.append((tuple(cur), word.strip().lower() in LINES_REPEATABLE))
+                    cur = None
+                elif cur is not None:
+                    if in_name or not qty[tok]:
+                        in_name = True
+                        cur.append(tok)
+            if not in_ing or cur is None or not names:
+                continue
+            p = tuple(cur) if in_name else ()
+            banned = set()
+            for name, repeatable in names:
+                if len(name) > len(p) and name[:len(p)] == p and (p or len(name) == 1 or not repeatable):
+                    banned.add(name[len(p)])
+                if p and name == p:
+                    banned.add(ids["newline"])
+            banned.discard(gold[t])
+            for k in banned:
+                bs.append(b); ts.append(t); toks.append(k)
+    if not toks:
+        return logits.sum() * 0
+    dev = logits.device
+    bs, ts, toks = (torch.tensor(v, device=dev) for v in (bs, ts, toks))
+    lp = torch.log_softmax(logits[bs, ts].float(), -1).gather(1, toks[:, None])[:, 0]
+    return -torch.log1p(-lp.exp().clamp(max=1 - 1e-6)).mean()
+
+
+# ESP32AI_QAT_STEPS=<n>: quantisation-aware training for the last n steps. Each step runs
+# forward and backward with the weights rounded as export.py rounds them for the device
+# (symmetric int4, -7..7, one fp16 scale per 128 weights along a row), and applies the
+# update to the full-precision weights (a straight-through estimator). The model learns
+# weights that keep working after the 4-bit export, and the drinks it writes for the
+# sequence-level penalties come from the device-like model.
+QAT_GROUP = 128
+QAT_NAMES = ("tok_emb.weight", "ple_model_proj.weight", "ple_table.weight", "attn.qkv.weight",
+             "attn.proj.weight", "ffn.gate.weight", "ffn.up.weight", "ffn.down.weight",
+             "ple_gate.weight", "ple_proj.weight")
+
+
+@torch.no_grad()
+def fake_int4(w):
+    x = w.float().reshape(-1, w.shape[-1])
+    out = torch.empty_like(x)
+    for a in range(0, x.shape[1], QAT_GROUP):
+        seg = x[:, a:a + QAT_GROUP]
+        sc = (seg.abs().amax(dim=1, keepdim=True) / 7).clamp_min(1e-8).half().float()
+        out[:, a:a + QAT_GROUP] = torch.clamp(torch.round(seg / sc), -7, 7) * sc
+    return out.reshape(w.shape).to(w.dtype)
+
+
+def qat_params(model):
+    return [p for n, p in model.named_parameters() if n.endswith(QAT_NAMES)]
+
+
+# ESP32AI_UL_SEQ=<weight>: unlikelihood on the model's own drinks (sequence-level, as in
+# Welleck et al. 2020). Every ESP32AI_UL_SEQ_EVERY steps the model writes a drink from the
+# header of each training window (temperature 0.7, top-k 40, as on the device). Any
+# ingredient line whose name repeats an earlier line's, amounts aside ("1 dash orange
+# bitters" then "2 dashes orange bitters"), has its name tokens penalised. This reaches
+# the repeats the model actually makes, which a penalty on training text alone sees rarely.
+def line_names(row, qty, nl, ids):
+    """Ingredient lines of one token sequence: a list of (name tokens, name positions)."""
+    out, in_ing, cur, pos, in_name = [], False, None, None, False
+    for t, tok in enumerate(row):
+        if tok == ids["eot"] or tok == ids["met"] or tok == ids["title"]:
+            if in_ing and cur:
+                out.append((tuple(cur), pos))
+            in_ing, cur = False, None
+            if tok != ids["met"]:
+                break
+        elif tok == ids["ing"]:
+            in_ing, cur = True, None
+        elif in_ing:
+            if tok == ids["dash"] and cur is None:
+                cur, pos, in_name = [], [], False
+            elif tok in nl:
+                if cur:
+                    out.append((tuple(cur), pos))
+                cur = None
+            elif cur is not None and (in_name or not qty[tok]):
+                in_name = True
+                cur.append(tok)
+                pos.append(t)
+    return out
+
+
+@torch.no_grad()
+def write_drinks(model, prompts, max_new, stop, temperature=0.7, top_k=40):
+    """Sample until every row has written the stop token (the Title line ends the list)."""
+    idx = prompts
+    done = torch.zeros(len(idx), dtype=torch.bool, device=idx.device)
+    for _ in range(max_new):
+        logits, _ = model(idx[:, -model.cfg.seq_len:])
+        logits = logits[:, -1, :] / temperature
+        v, _ = torch.topk(logits, top_k)
+        logits[logits < v[:, [-1]]] = -float("inf")
+        nxt = torch.multinomial(torch.softmax(logits, -1), 1)
+        idx = torch.cat([idx, nxt], 1)
+        done |= nxt[:, 0] == stop
+        if done.all():
+            break
+    return idx
+
+
+# ESP32AI_UL_NAMES=<weight>: in the same drinks, now written on through the title, a title
+# that names a classic drink the ingredients are not ("Negroni" with no Campari) has its
+# tokens penalised. ESP32AI_CLASSICS=<folder> holds classics.py and classics.json.
+NAMES = {}
+
+
+def names_setup(tok_path):
+    import importlib.util
+    from tokenizers import Tokenizer
+    folder = os.environ["ESP32AI_CLASSICS"]
+    spec = importlib.util.spec_from_file_location("classics", os.path.join(folder, "classics.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    NAMES["borrowed"] = mod.borrowed
+    NAMES["tok"] = Tokenizer.from_file(str(tok_path))
+    print(f"name unlikelihood: {len(mod.CLASSICS)} classic drinks")
+
+
+def seq_loss(model, x, qty, rep, nl, ids, max_new=110, names_w=0.0):
+    """Write each window's ingredient list (and title, for the name check) from its header,
+    and penalise the name tokens of repeated lines and of a borrowed classic name.
+    Returns (loss, drinks, repeats, borrowed)."""
+    rows = []
+    for row in x.tolist():
+        if ids["ing"] not in row:
+            continue
+        k = row.index(ids["ing"]) + 2     # "Ingredients" ":" -> the model writes the list
+        rows.append(row[:k])
+    if not rows:
+        return x.new_zeros((), dtype=torch.float), 0, 0, 0
+    # Batch the prompts of the most common length (no padding needed).
+    from collections import Counter
+    n = Counter(len(r) for r in rows).most_common(1)[0][0]
+    prompts = torch.tensor([r for r in rows if len(r) == n], device=x.device)
+    was = model.training
+    model.eval()
+    out = write_drinks(model, prompts, max_new, ids["met"] if names_w else ids["title"])
+    model.train(was)
+    bs, ts, ws = [], [], []
+    drinks = repeats = borrowed = 0
+    for b, row in enumerate(out.tolist()):
+        drinks += 1
+        seen, hit = set(), False
+        for name, pos in line_names(row, qty, nl, ids):
+            if name in seen:
+                hit = True
+                for t in pos:
+                    bs.append(b); ts.append(t); ws.append(1.0)
+            seen.add(name)
+        repeats += hit
+        if names_w and ids["title"] in row[n:]:
+            ti = row.index(ids["title"], n)
+            end = ti + 2
+            while end < len(row) and row[end] not in nl and row[end] != ids["met"]:
+                end += 1
+            tok = NAMES["tok"]
+            title, ings = tok.decode(row[ti + 2:end]).strip(), tok.decode(row[n:ti])
+            if NAMES["borrowed"](title, ings):
+                borrowed += 1
+                for t in range(ti + 2, end):
+                    bs.append(b); ts.append(t); ws.append(names_w)
+    if not bs:
+        return x.new_zeros((), dtype=torch.float), drinks, 0, borrowed
+    logits, _ = model(out[:, :-1])
+    bt = torch.tensor(bs, device=x.device)
+    tt = torch.tensor(ts, device=x.device)
+    lp = torch.log_softmax(logits[bt, tt - 1].float(), -1).gather(1, out[bt, tt][:, None])[:, 0]
+    w = torch.tensor(ws, device=x.device)
+    return (-torch.log1p(-lp.exp().clamp(max=1 - 1e-6)) * w).sum() / w.sum(), drinks, repeats, borrowed
 
 
 def ul_loss(logits, x, y, content, ing, met):
@@ -352,6 +585,18 @@ def main():
     ul_args = ul_setup(tok_path, args.vocab, device) if ul_w or um_w or ls_w else None
     ls_args = list_setup(tok_path, args.vocab, device) if ls_w else None
     um_args = method_setup(tok_path, args.vocab, device) if um_w else None
+    ln_w = float(os.environ.get("ESP32AI_UL_LINES", "0"))
+    sq_w = float(os.environ.get("ESP32AI_UL_SEQ", "0"))
+    sq_every = int(os.environ.get("ESP32AI_UL_SEQ_EVERY", "4"))
+    ln_args = lines_setup(tok_path, args.vocab) if ln_w or sq_w else None
+    sq_drinks = sq_repeats = sq_borrowed = 0
+    qat_steps = int(os.environ.get("ESP32AI_QAT_STEPS", "0"))
+    qat_ps = qat_params(model) if qat_steps else []
+    if qat_steps:
+        print(f"quantisation-aware training: last {qat_steps} steps, {len(qat_ps)} tensors")
+    nm_w = float(os.environ.get("ESP32AI_UL_NAMES", "0"))
+    if nm_w:
+        names_setup(tok_path)
 
     name = f"{args.arm}{'-' + args.tag if args.tag else ''}-s{args.seed}"
     history, best = [], float("inf")
@@ -362,6 +607,11 @@ def main():
         for g in opt.param_groups:
             g["lr"] = lr
         x, y = train_b()
+        qat = qat_steps and step >= args.steps - qat_steps
+        if qat:   # forward and backward on the 4-bit weights, update the full ones
+            full = [p.data.clone() for p in qat_ps]
+            for p in qat_ps:
+                p.data.copy_(fake_int4(p.data))
         logits, loss = model(x, y)
         if ul_w:
             ul = ul_loss(logits, x, y, *ul_args)
@@ -370,8 +620,17 @@ def main():
             loss = loss + um_w * method_loss(logits, x, y, *um_args, *ul_args[1:])
         if ls_w:
             loss = loss + ls_w * list_loss(logits, x, y, *ls_args, *ul_args)
+        if ln_w:
+            loss = loss + ln_w * lines_loss(logits, x, y, *ln_args)
+        if sq_w and step % sq_every == 0 and step >= args.warmup:
+            sl, nd, nr, nb = seq_loss(model, x, *ln_args, names_w=nm_w)
+            sq_drinks += nd; sq_repeats += nr; sq_borrowed += nb
+            loss = loss + sq_w * sl
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if qat:
+            for p, f in zip(qat_ps, full):
+                p.data.copy_(f)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
@@ -382,7 +641,10 @@ def main():
             history.append({"step": step, "tokens": tok, "train": loss.item(), "val": vl})
             print(
                 f"{name} step {step:5d} | tok {tok / 1e6:6.1f}M | train {loss.item():.4f} "
-                f"| val {vl:.4f} | ppl {math.exp(vl):7.2f} | {time.time() - t0:5.0f}s",
+                f"| val {vl:.4f} | ppl {math.exp(vl):7.2f} | {time.time() - t0:5.0f}s"
+                + (f" | own drinks repeating {100 * sq_repeats / max(1, sq_drinks):.0f}% of {sq_drinks}"
+                   if sq_w else "")
+                + (f", borrowing a name {100 * sq_borrowed / max(1, sq_drinks):.0f}%" if nm_w else ""),
                 flush=True,
             )
 
