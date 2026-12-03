@@ -5,6 +5,32 @@
   <a href="https://www.linkedin.com/in/slvdev/">LinkedIn</a>
 </p>
 
+> **About this fork.** This is a fork of [slvDev/esp32-ai](https://github.com/slvDev/esp32-ai)
+> at commit `52ebcbb`, with training options added to `research/tinystories/train.py` for
+> a set of small on-device apps for the M5Stack CoreS3. Every option is an environment
+> variable and off by default, so the script trains TinyStories as before.
+>
+> | Option | What it does | Used by |
+> |---|---|---|
+> | `ESP32AI_DATA` | Train on another corpus prepared the same way | all |
+> | `ESP32AI_INIT` | Start from a saved checkpoint (same model shape) | all |
+> | `ESP32AI_DEVICE` | Pick the device, such as `cpu` while the GPU is busy | Card Maker |
+> | `ESP32AI_ALIGN_EOT` | Start each training window at the start of a document | all |
+> | `ESP32AI_UL` | Penalise ingredients repeated in a list | recipes |
+> | `ESP32AI_UL_LIST` | Penalise ingredients repeated in lists inside method steps | recipes, cocktails |
+> | `ESP32AI_UL_METHOD`, `ESP32AI_METHOD_WORDS` | Penalise method ingredients the list never mentions | recipes, cocktails |
+> | `ESP32AI_UL_LINES` | Penalise an ingredient line that repeats an earlier one | cocktails |
+> | `ESP32AI_UL_SEQ`, `ESP32AI_UL_SEQ_EVERY` | Penalise repeats in drinks the model writes itself | cocktails |
+> | `ESP32AI_UL_NAMES`, `ESP32AI_CLASSICS` | Penalise a drink named after a classic it doesn't match | cocktails |
+> | `ESP32AI_QAT_STEPS` | Train the last steps with weights rounded to 4 bits as the export does | cocktails, Bard Lite |
+>
+> The apps: [Recipe Maker](https://github.com/justinmclean/esp32-recipe-maker),
+> [Sprite Maker](https://github.com/justinmclean/esp32-sprite-maker),
+> [Card Maker](https://github.com/justinmclean/esp32-card-maker),
+> [Cocktail Maker](https://github.com/justinmclean/esp32-cocktail-maker) and
+> [Bard Lite](https://github.com/justinmclean/esp32-bard-lite). The rest of this README is
+> slvDev's, unchanged.
+
 ![28.9M-parameter LLM running on an ESP32-S3](media/esp32-ple-demo.gif)
 
 This is a 28.9 million parameter language model that generates text on an ESP32-S3
