@@ -28,6 +28,12 @@
 > | `--dropout` | Dropout on attention and residual branches, in training only | |
 > | `--distill-from`, `--distill-alpha`, `--distill-temp` | Learn from a bigger teacher model's outputs too | |
 >
+> `research/tinystories/export.py` gains `--group` and `--table-group`, the number of weights
+> per 4-bit scale (default 128). A model trained without QAT loses less to rounding with
+> `--group 32 --table-group 128`: on Recipe Maker's model, 0.110 nats of held-out loss
+> became 0.087 for 80 KB more flash. A model trained with QAT should export at the group it
+> was trained at (`ESP32AI_QAT_GROUP`, default 128).
+>
 > On the ESP32-S3, `runtime/llm_s3.h` runs the model on the chip's vector instructions, and
 > `runtime/llm.h` gains a quantised attention cache, multi-query attention, a prompt helper
 > and a fast top-k sampler. Together they take Bard Lite's model from 95 to 44 ms per token
