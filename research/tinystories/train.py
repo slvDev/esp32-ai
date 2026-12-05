@@ -523,6 +523,9 @@ def main():
     ap.add_argument("--d-model", type=int, default=128)
     ap.add_argument("--n-layers", type=int, default=6)
     ap.add_argument("--n-heads", type=int, default=4)
+    ap.add_argument("--kv-heads", type=int, default=None,
+                    help="key/value heads, each shared by n-heads / kv-heads query heads; "
+                         "1 is multi-query attention. Default: one per query head")
     ap.add_argument("--fixed-ffn", type=int, default=None,
                     help="pin ffn_hidden and skip the core solver (table-scaling sweep)")
     # Published experiments always pass --vocab; the default is for ad-hoc runs.
@@ -562,14 +565,15 @@ def main():
     os.makedirs(RUNS, exist_ok=True)
 
     base = Config(seq_len=args.seq_len, ple_dim=args.ple_dim, vocab_size=args.vocab,
-                  d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads)
+                  d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads,
+                  n_kv_heads=args.kv_heads)
     model = make_model(args.arm, args.target_core, base, fixed_ffn=args.fixed_ffn).to(device)
     # ESP32AI_INIT=<checkpoint.pt>: fine-tune, starting from a trained model's weights
     # instead of random ones. The arguments must describe the same model shape.
     init = os.environ.get("ESP32AI_INIT")
     if init:
         ck0 = torch.load(init, map_location=device, weights_only=False)
-        if ck0["cfg"] != model.cfg.__dict__:
+        if Config(**ck0["cfg"]).__dict__ != model.cfg.__dict__:
             raise SystemExit(f"{init} has a different model shape:\n{ck0['cfg']}\n"
                              f"{model.cfg.__dict__}")
         model.load_state_dict(ck0["state"])
@@ -726,7 +730,11 @@ def main():
     # Identity and schedule live only in the filename and the sidecar JSON
     # otherwise, so a checkpoint copied over another name, or trained on a
     # different schedule, would pass every content check.
-    torch.save({"cfg": cfg.__dict__, "state": model.state_dict(),
+    # n_kv_heads is saved only when set, so other checkpoints stay readable by
+    # code that predates it.
+    saved_cfg = {k: v for k, v in cfg.__dict__.items()
+                 if not (k == "n_kv_heads" and v is None)}
+    torch.save({"cfg": saved_cfg, "state": model.state_dict(),
                 "tokenizer_sha256": tok_sha,
                 "seed": args.seed, "tag": args.tag, "name": name,
                 "training": result["training"]},

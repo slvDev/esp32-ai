@@ -85,6 +85,27 @@ one. Held-out loss moved by at most 0.002 nats on the five app models. `s.kcache
 `s.vcache` are unused with it, so don't allocate them. It needs a head size (width /
 heads) of 32 or less. From [slvDev/esp32-ai#24](https://github.com/slvDev/esp32-ai/pull/24).
 
+## Multi-query attention
+
+Train with `--kv-heads 1` and every query head shares one key and one value head, so the
+attention cache, which every token reads in full, is a quarter of the size with 4 heads.
+`--kv-heads 2` shares each pair. `--target-core` keeps the parameter count the same, so
+the weights saved in attention go to the feed-forward layers. The export marks the file
+as version 2; runtimes from before this refuse it rather than misread it. An app needs
+only this `llm.h`: buffers sized for a 4-head model are big enough.
+
+Three Bard-shaped models, trained identically on Bard Lite's data, measured on the
+board with two cores and the quantised cache, over all 256 positions:
+
+| Key/value heads | Held-out loss, 4-bit | ms/token | + 176 KB internal RAM | Last quarter of the context |
+|---|---|---|---|---|
+| 4 (the default) | 3.968 | 51.5 | 45.0 | 61.7 |
+| 2 | 3.966 | 48.5 | 42.0 | 59.3 |
+| 1 | 3.933 | 43.4 | 36.8 | 48.0 |
+
+Multi-query lost nothing in quality here (one training run each), and the later in the
+context, the more time it saves.
+
 ## Prompts
 
 ```c

@@ -15,10 +15,11 @@
 #include <string.h>
 
 #define LLM_MAGIC 0x00454C50u        /* "PLE\0" */
-#define LLM_FORMAT_VERSION 1u
+#define LLM_FORMAT_VERSION 2u         /* 2 appends n_kv_heads */
 #define LLM_FLAG_TIED_HEAD 1u        /* head is the token embedding */
 #define LLM_FLAGS_KNOWN LLM_FLAG_TIED_HEAD
 #define LLM_HEADER_BYTES 56u         /* version 1 */
+#define LLM_HEADER_BYTES_KV 60u      /* version 2 */
 #define LLM_HEADER_MAX 4096u         /* sanity bound on a future header */
 #define LLM_MAX_LAYERS 32            /* fixed per-layer arrays below */
 #define RMS_EPS 1e-6f
@@ -28,6 +29,9 @@
 typedef struct {
   int vocab, dim, n_layers, n_heads, ffn, ple_dim, seq_len, group;
   float rope_theta;
+  /* Key/value heads, each shared by n_heads / n_kv_heads query heads. Equal to
+   * n_heads for a version 1 file. */
+  int n_kv_heads;
 } Cfg;
 
 // A group-wise int4 tensor viewed in place: ragged packed nibbles (row-aligned
@@ -363,6 +367,12 @@ static int llm_load(const uint8_t *base, Model *m) {
   m->c.dim = hv[0]; m->c.n_layers = hv[1]; m->c.n_heads = hv[2];
   m->c.ffn = hv[3]; m->c.ple_dim = hv[4]; m->c.seq_len = hv[5]; m->c.group = hv[6];
   memcpy(&m->c.rope_theta, p, 4); p += 4;
+  m->c.n_kv_heads = m->c.n_heads;
+  if (h[1] >= 2) {
+    if (h[2] < LLM_HEADER_BYTES_KV) return -2;
+    int32_t kv; memcpy(&kv, p, 4); p += 4;
+    m->c.n_kv_heads = kv;
+  }
   /* Skip any fields a later version appended. */
   p = base + h[2];
 
@@ -373,7 +383,8 @@ static int llm_load(const uint8_t *base, Model *m) {
       m->c.seq_len <= 0 || m->c.group <= 0 ||
       m->c.n_layers <= 0 || m->c.n_layers > LLM_MAX_LAYERS ||
       m->c.n_heads <= 0 || m->c.dim % m->c.n_heads != 0 ||
-      (m->c.dim / m->c.n_heads) % 2 != 0)
+      (m->c.dim / m->c.n_heads) % 2 != 0 ||
+      m->c.n_kv_heads <= 0 || m->c.n_heads % m->c.n_kv_heads != 0)
     return -2;
 #ifdef LLM_KV_QUANT
   if (m->c.dim / m->c.n_heads > LLM_KPAD) return -2;
@@ -400,7 +411,7 @@ static int llm_load(const uint8_t *base, Model *m) {
   p = bind_q(p, &m->ple_table, V, L * P);
   for (int i = 0; i < L; i++) {
     p = bind_f(p, &m->attn_norm[i], D);
-    p = bind_q(p, &m->qkv[i], 3 * D, D);
+    p = bind_q(p, &m->qkv[i], D + 2 * (D / m->c.n_heads) * m->c.n_kv_heads, D);
     p = bind_q(p, &m->attn_proj[i], D, D);
     p = bind_f(p, &m->ffn_norm[i], D);
     p = bind_q(p, &m->gate[i], F, D);
@@ -532,12 +543,12 @@ static inline int llm_core_stage_count(const Model *m) {
 typedef struct Scratch {
   float *x, *h, *qkv, *att, *g1, *g2, *ple, *tmpP, *trow, *logits;
   float *scores; // [seq_len], reused by each attention head
-  float *kcache, *vcache; // [L * seq_len * D]; unused under LLM_KV_QUANT
+  float *kcache, *vcache; // [L * seq_len * n_kv_heads * head_dim]; unused under LLM_KV_QUANT
 #ifdef LLM_KV_QUANT
-  int8_t  *k8;    // [L][S][H][LLM_KPAD] int8 keys, zero padded
-  float   *ks;    // [L][S][H] key scales
-  int16_t *v16t;  // [L][H][Dh][S] int16 values, one row per feature
-  float   *vs;    // [L][S][H] value scales
+  int8_t  *k8;    // [L][S][KV][LLM_KPAD] int8 keys, zero padded
+  float   *ks;    // [L][S][KV] key scales
+  int16_t *v16t;  // [L][KV][Dh][S] int16 values, one row per feature
+  float   *vs;    // [L][S][KV] value scales
   int8_t  *q8;    // [LLM_KPAD] this head's query, 16-byte aligned
   int16_t *w16;   // [S] this head's softmax weights, 16-byte aligned
   int8_t  *q8b;   // second set of the three, for a second core
@@ -569,14 +580,14 @@ static void llm_profile_reset(Scratch *s) {
  * carved out of main instead, in which case main must be sized with
  * llm_kv_quant_bytes (the sum of all three). Sizes include alignment slack. */
 static inline size_t llm_kv_key_bytes(const Model *m) {
-  return (size_t)m->c.n_layers * m->c.seq_len * m->c.n_heads * LLM_KPAD + 16;
+  return (size_t)m->c.n_layers * m->c.seq_len * m->c.n_kv_heads * LLM_KPAD + 16;
 }
 static inline size_t llm_kv_hot_bytes(const Model *m) {
   size_t S = m->c.seq_len;
   return 2 * (LLM_KPAD + S * sizeof(int16_t)) + S * sizeof(float) + 48;
 }
 static inline size_t llm_kv_main_bytes(const Model *m) {
-  size_t L = m->c.n_layers, S = m->c.seq_len, H = m->c.n_heads, Dh = m->c.dim / m->c.n_heads;
+  size_t L = m->c.n_layers, S = m->c.seq_len, H = m->c.n_kv_heads, Dh = m->c.dim / m->c.n_heads;
   return L * H * Dh * S * sizeof(int16_t) + 2 * L * S * H * sizeof(float) + 16;
 }
 static inline size_t llm_kv_quant_bytes(const Model *m) {
@@ -587,7 +598,7 @@ static inline uint8_t *llm_align16(void *p) {
 }
 static inline void llm_kv_quant_bind(const Model *m, Scratch *s, void *main_buf,
                                      void *key_buf, void *hot_buf) {
-  size_t L = m->c.n_layers, S = m->c.seq_len, H = m->c.n_heads, Dh = m->c.dim / m->c.n_heads;
+  size_t L = m->c.n_layers, S = m->c.seq_len, H = m->c.n_kv_heads, Dh = m->c.dim / m->c.n_heads;
   uint8_t *p = llm_align16(main_buf);
   s->v16t = (int16_t *)p; p += L * H * Dh * S * sizeof(int16_t); /* S*2-byte rows */
   s->ks = (float *)p;     p += L * S * H * sizeof(float);
@@ -611,6 +622,7 @@ static inline void llm_kv_quant_bind(const Model *m, Scratch *s, void *main_buf,
 static void llm_attend_heads(Model *m, Scratch *s, int l, int pos, int h0, int h1,
                              int8_t *q8, int16_t *w16, float *scores) {
   int D = m->c.dim, H = m->c.n_heads, Dh = D / H, S = m->c.seq_len;
+  int KV = m->c.n_kv_heads, rep = H / KV;   /* the cache holds KV heads */
   float scale = 1.f / sqrtf((float)Dh);
   int nk = LLM_KPAD / 16, n16 = (pos + 1 + 7) / 8;
   const float *q = s->qkv;
@@ -626,13 +638,14 @@ static void llm_attend_heads(Model *m, Scratch *s, int l, int pos, int h0, int h
     }
     for (int i = Dh; i < LLM_KPAD; i++) q8[i] = 0;
     float qs = qmax / 127.f * scale;
-    const int8_t *kb = s->k8 + ((size_t)l * S * H + hh) * LLM_KPAD;
-    const float *ksb = s->ks + (size_t)l * S * H + hh;
-    const float *vsb = s->vs + (size_t)l * S * H + hh;
+    int kh = hh / rep;
+    const int8_t *kb = s->k8 + ((size_t)l * S * KV + kh) * LLM_KPAD;
+    const float *ksb = s->ks + (size_t)l * S * KV + kh;
+    const float *vsb = s->vs + (size_t)l * S * KV + kh;
     float maxs = -1e30f;
     for (int t = 0; t <= pos; t++) {
-      float dot = (float)LLM_DOT_S8V(q8, kb + (size_t)t * H * LLM_KPAD, nk)
-                  * qs * ksb[(size_t)t * H];
+      float dot = (float)LLM_DOT_S8V(q8, kb + (size_t)t * KV * LLM_KPAD, nk)
+                  * qs * ksb[(size_t)t * KV];
       scores[t] = dot;
       if (dot > maxs) maxs = dot;
     }
@@ -641,7 +654,7 @@ static void llm_attend_heads(Model *m, Scratch *s, int l, int pos, int h0, int h
     for (int t = 0; t <= pos; t++) {
       float w = expf(scores[t] - maxs);
       denom += w;
-      float wv = w * vsb[(size_t)t * H];
+      float wv = w * vsb[(size_t)t * KV];
       scores[t] = wv;
       if (wv > wmax) wmax = wv;
     }
@@ -649,7 +662,7 @@ static void llm_attend_heads(Model *m, Scratch *s, int l, int pos, int h0, int h
     for (int t = 0; t <= pos; t++) w16[t] = (int16_t)lrintf(scores[t] * winv);
     for (int t = pos + 1; t < n16 * 8; t++) w16[t] = 0;
     float os = wmax / 32767.f / denom;
-    const int16_t *vt = s->v16t + ((size_t)l * H + hh) * Dh * S;
+    const int16_t *vt = s->v16t + ((size_t)l * KV + kh) * Dh * S;
     for (int i = 0; i < Dh; i++)
       ao[i] = (float)LLM_DOT_S16V(vt + (size_t)i * S, w16, n16) * os;
   }
@@ -667,6 +680,7 @@ static void llm_attend_heads(Model *m, Scratch *s, int l, int pos, int h0, int h
 static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_logits) {
   int D = m->c.dim, L = m->c.n_layers, P = m->c.ple_dim, F = m->c.ffn;
   int H = m->c.n_heads, Dh = D / H, S = m->c.seq_len;
+  int KV = m->c.n_kv_heads, KVD = KV * Dh, rep = H / KV;
 #ifdef LLM_PROFILE
   uint64_t profile_t0 = (uint64_t)LLM_PROFILE_NOW();
 #endif
@@ -701,29 +715,35 @@ static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_lo
   for (int l = 0; l < L; l++) {
     // ---- attention
     rmsnorm(s->x, m->attn_norm[l], D, s->h);
-    LLM_LMV(m, &m->qkv[l], s->h, s->qkv);        // [3D]
-    float *q = s->qkv, *k = s->qkv + D, *v = s->qkv + 2 * D;
+    LLM_LMV(m, &m->qkv[l], s->h, s->qkv);        // [D + 2*KVD]
+    float *q = s->qkv, *k = s->qkv + D, *v = s->qkv + D + KVD;
     // split-half RoPE at position pos, per head
     for (int hh = 0; hh < H; hh++) {
-      float *qh = q + hh * Dh, *kh = k + hh * Dh;
+      float *qh = q + hh * Dh;
       for (int i = 0; i < Dh / 2; i++) {
         float c = rope_c[i], sn = rope_s[i];
         float q1 = qh[i], q2 = qh[i + Dh / 2];
         qh[i] = q1 * c - q2 * sn; qh[i + Dh / 2] = q2 * c + q1 * sn;
+      }
+    }
+    for (int hh = 0; hh < KV; hh++) {
+      float *kh = k + hh * Dh;
+      for (int i = 0; i < Dh / 2; i++) {
+        float c = rope_c[i], sn = rope_s[i];
         float k1 = kh[i], k2 = kh[i + Dh / 2];
         kh[i] = k1 * c - k2 * sn; kh[i + Dh / 2] = k2 * c + k1 * sn;
       }
     }
 #ifdef LLM_KV_QUANT
     // ---- quantized cache: store this position's k (int8) and v (int16)
-    for (int hh = 0; hh < H; hh++) {
+    for (int hh = 0; hh < KV; hh++) {
       const float *kh = k + hh * Dh, *vh = v + hh * Dh;
       float kmax = 1e-8f, vmax = 1e-8f;
       for (int i = 0; i < Dh; i++) {
         float a = fabsf(kh[i]); if (a > kmax) kmax = a;
         a = fabsf(vh[i]);       if (a > vmax) vmax = a;
       }
-      size_t slot = ((size_t)l * S + pos) * H + hh;
+      size_t slot = ((size_t)l * S + pos) * KV + hh;
       int8_t *kd = s->k8 + slot * LLM_KPAD;
       float kinv = 127.f / kmax;
       for (int i = 0; i < Dh; i++) {
@@ -732,7 +752,7 @@ static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_lo
       }
       for (int i = Dh; i < LLM_KPAD; i++) kd[i] = 0;
       s->ks[slot] = kmax / 127.f;
-      int16_t *vt = s->v16t + ((size_t)l * H + hh) * Dh * S;
+      int16_t *vt = s->v16t + ((size_t)l * KV + hh) * Dh * S;
       float vinv = 32767.f / vmax;
       for (int i = 0; i < Dh; i++) {
         int q16 = (int)lrintf(vh[i] * vinv);
@@ -744,9 +764,9 @@ static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_lo
     if (m->attn_heads) m->attn_heads(m, s, l, pos);
     else llm_attend_heads(m, s, l, pos, 0, H, s->q8, s->w16, s->scores);
 #else
-    float *kc = s->kcache + (size_t)l * S * D, *vc = s->vcache + (size_t)l * S * D;
-    memcpy(kc + (size_t)pos * D, k, D * sizeof(float));
-    memcpy(vc + (size_t)pos * D, v, D * sizeof(float));
+    float *kc = s->kcache + (size_t)l * S * KVD, *vc = s->vcache + (size_t)l * S * KVD;
+    memcpy(kc + (size_t)pos * KVD, k, KVD * sizeof(float));
+    memcpy(vc + (size_t)pos * KVD, v, KVD * sizeof(float));
     // causal attention over 0..pos
     float scale = 1.f / sqrtf((float)Dh);
     for (int hh = 0; hh < H; hh++) {
@@ -756,7 +776,7 @@ static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_lo
       float maxs = -1e30f;
       // pass 1: max for stable softmax
       for (int t = 0; t <= pos; t++) {
-        float *kt = kc + (size_t)t * D + hh * Dh, dot = 0.f;
+        float *kt = kc + (size_t)t * KVD + (hh / rep) * Dh, dot = 0.f;
         for (int i = 0; i < Dh; i++) dot += qh[i] * kt[i];
         dot *= scale;
         s->scores[t] = dot;
@@ -765,7 +785,7 @@ static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_lo
       float denom = 0.f;
       for (int t = 0; t <= pos; t++) {
         float w = expf(s->scores[t] - maxs); denom += w;
-        float *vt = vc + (size_t)t * D + hh * Dh;
+        float *vt = vc + (size_t)t * KVD + (hh / rep) * Dh;
         for (int i = 0; i < Dh; i++) ao[i] += w * vt[i];
       }
       for (int i = 0; i < Dh; i++) ao[i] /= denom;

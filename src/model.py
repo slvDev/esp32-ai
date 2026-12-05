@@ -47,6 +47,10 @@ class Config:
     d_model: int = 128
     n_layers: int = 6
     n_heads: int = 4
+    # Key/value heads. None means one per query head. Fewer, each shared by
+    # n_heads / n_kv_heads query heads (grouped-query attention; 1 is
+    # multi-query), shrink the attention cache that every token reads.
+    n_kv_heads: int | None = None
     ffn_hidden: int = 256
     seq_len: int = 512
     ple_dim: int = 64
@@ -55,6 +59,10 @@ class Config:
     @property
     def head_dim(self):
         return self.d_model // self.n_heads
+
+    @property
+    def kv_heads(self):
+        return self.n_heads if self.n_kv_heads is None else self.n_kv_heads
 
     @property
     def uses_per_layer(self):
@@ -120,18 +128,23 @@ class Attention(nn.Module):
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg
-        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
+        assert cfg.n_heads % cfg.kv_heads == 0, "n_heads must be a multiple of n_kv_heads"
+        self.kv_dim = cfg.kv_heads * cfg.head_dim
+        self.qkv = nn.Linear(cfg.d_model, cfg.d_model + 2 * self.kv_dim, bias=False)
         self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.dropout = 0.0   # on the attention weights, in training only; see set_dropout
 
     def forward(self, x, cos, sin):
         B, T, C = x.shape
-        H, Dh = self.cfg.n_heads, self.cfg.head_dim
-        q, k, v = self.qkv(x).split(C, dim=2)
+        H, KV, Dh = self.cfg.n_heads, self.cfg.kv_heads, self.cfg.head_dim
+        q, k, v = self.qkv(x).split([C, self.kv_dim, self.kv_dim], dim=2)
         q = q.view(B, T, H, Dh).transpose(1, 2)
-        k = k.view(B, T, H, Dh).transpose(1, 2)
-        v = v.view(B, T, H, Dh).transpose(1, 2)
+        k = k.view(B, T, KV, Dh).transpose(1, 2)
+        v = v.view(B, T, KV, Dh).transpose(1, 2)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if KV != H:   # query head h reads key/value head h // (H / KV)
+            k = k.repeat_interleave(H // KV, dim=1)
+            v = v.repeat_interleave(H // KV, dim=1)
         o = F.scaled_dot_product_attention(q, k, v, is_causal=True,
                                            dropout_p=self.dropout if self.training else 0.0)
         return self.proj(o.transpose(1, 2).contiguous().view(B, T, C))

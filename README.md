@@ -24,13 +24,14 @@
 > | `ESP32AI_UL_SEQ`, `ESP32AI_UL_SEQ_EVERY` | Penalise repeats in drinks the model writes itself | cocktails |
 > | `ESP32AI_UL_NAMES`, `ESP32AI_CLASSICS` | Penalise a drink named after a classic it doesn't match | cocktails |
 > | `ESP32AI_QAT_STEPS`, `ESP32AI_QAT_GROUP` | Train the last steps (default 300) with weights rounded to 4 bits as the export does | cocktails, Bard Lite |
+> | `--kv-heads` | Share key/value heads across query heads (1 is multi-query attention) | |
 > | `--dropout` | Dropout on attention and residual branches, in training only | |
 > | `--distill-from`, `--distill-alpha`, `--distill-temp` | Learn from a bigger teacher model's outputs too | |
 >
 > On the ESP32-S3, `runtime/llm_s3.h` runs the model on the chip's vector instructions, and
-> `runtime/llm.h` gains a quantised attention cache, a prompt helper and a fast top-k
-> sampler. Together they take Bard Lite's model from 95 to 44 ms per token with no
-> measurable loss in quality. How to use them, and what each one gains, is in
+> `runtime/llm.h` gains a quantised attention cache, multi-query attention, a prompt helper
+> and a fast top-k sampler. Together they take Bard Lite's model from 95 to 44 ms per token
+> with no measurable loss in quality, and a model trained with `--kv-heads 1` to 37. How to use them, and what each one gains, is in
 > [`runtime/README.md`](runtime/README.md).
 >
 > The apps: [Recipe Maker](https://github.com/justinmclean/esp32-recipe-maker),
