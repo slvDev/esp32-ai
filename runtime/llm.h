@@ -680,7 +680,7 @@ static void llm_attend_heads(Model *m, Scratch *s, int l, int pos, int h0, int h
 static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_logits) {
   int D = m->c.dim, L = m->c.n_layers, P = m->c.ple_dim, F = m->c.ffn;
   int H = m->c.n_heads, Dh = D / H, S = m->c.seq_len;
-  int KV = m->c.n_kv_heads, KVD = KV * Dh, rep = H / KV;
+  int KV = m->c.n_kv_heads, KVD = KV * Dh;
 #ifdef LLM_PROFILE
   uint64_t profile_t0 = (uint64_t)LLM_PROFILE_NOW();
 #endif
@@ -767,8 +767,9 @@ static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_lo
     float *kc = s->kcache + (size_t)l * S * KVD, *vc = s->vcache + (size_t)l * S * KVD;
     memcpy(kc + (size_t)pos * KVD, k, KVD * sizeof(float));
     memcpy(vc + (size_t)pos * KVD, v, KVD * sizeof(float));
-    // causal attention over 0..pos
+    // causal attention over 0..pos; query head hh reads key/value head hh / rep
     float scale = 1.f / sqrtf((float)Dh);
+    int rep = H / KV;
     for (int hh = 0; hh < H; hh++) {
       float *qh = q + hh * Dh;
       float *ao = s->att + hh * Dh;
@@ -846,7 +847,7 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
 #ifndef LLM_TOP_K_MAX
 #define LLM_TOP_K_MAX 256
 #endif
-static int llm_sample_top_k(const float *logits, int n, int k, float temp, float r) {
+static inline int llm_sample_top_k(const float *logits, int n, int k, float temp, float r) {
   if (temp <= 0.f || k <= 1) {
     int best = 0;
     for (int v = 1; v < n; v++) if (logits[v] > logits[best]) best = v;

@@ -13,6 +13,11 @@
  *       // NULL: 16-byte aligned PSRAM; 1: both cores; up to 96 KB of weights in internal RAM
  *   if (n < 0) ...                          // hooks untouched, the scalar path still runs
  *
+ * An app with several models calls llm_s3_init once for each: the tensors of every model
+ * stay packed (up to LLM_S3_MAX_TENSORS in all, enough for five 6-layer models), and
+ * sram_bytes is each call's own budget. llm_s3_bytes and llm_s3_sram_used count all of
+ * them.
+ *
  * At init every tensor (the core ones and the output head) is restaged from the model's
  * 4-bit codes into the kernels' packed int4 layout, and every row of every tensor is run
  * once through the SIMD path and compared, bit for bit, with llm.h's scalar int8 path
@@ -69,7 +74,9 @@ int64_t llm_s3_dot_s16v(const int16_t *a, const int16_t *b, uint32_t nvec);
 #endif
 
 #define LLM_S3_BLOCK 64                       /* rows per kernel call */
-#define LLM_S3_MAX_TENSORS (2 + 7 * LLM_MAX_LAYERS)
+#ifndef LLM_S3_MAX_TENSORS
+#define LLM_S3_MAX_TENSORS (2 + 7 * LLM_MAX_LAYERS)   /* across every model */
+#endif
 #define LLM_S3_ALLOC_FAILED -1
 #define LLM_S3_SELFTEST_FAILED -2
 
@@ -82,7 +89,7 @@ typedef struct {
 
 static LlmS3Tensor llm_s3_t[LLM_S3_MAX_TENSORS];
 static int llm_s3_n;
-static size_t llm_s3_bytes;             /* packed weights + scales, after init */
+static size_t llm_s3_bytes;             /* packed weights + scales, every model so far */
 static size_t llm_s3_sram_used;         /* of which in internal RAM */
 /* Activations for the matvec in flight, 16-byte aligned; the extra 32 bytes keep the
  * kernels' reads of a padded last chunk inside the buffer. Padded columns have zero
@@ -315,8 +322,9 @@ static int llm_s3_check(const LlmS3Tensor *k, float *ref, float *got) {
  * LLM_S3_* code with the hooks untouched. */
 static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core, size_t sram_bytes) {
   if (!alloc) alloc = llm_s3_default_alloc;
-  const QT *ts[LLM_S3_MAX_TENSORS];
-  int nt = 0, maxrows = 0;
+  const QT *ts[2 + 7 * LLM_MAX_LAYERS];
+  int nt = 0, maxrows = 0, first = llm_s3_n;   /* this model's tensors start at first */
+  size_t bytes = 0, sram = 0;
   ts[nt++] = &m->ple_model_proj;
   for (int l = 0; l < m->c.n_layers; l++) {
     ts[nt++] = &m->qkv[l];      ts[nt++] = &m->attn_proj[l];
@@ -324,13 +332,11 @@ static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core, size_t s
     ts[nt++] = &m->ple_gate[l]; ts[nt++] = &m->ple_proj[l];
   }
   ts[nt++] = &m->out_head;
-  llm_s3_n = 0;
-  llm_s3_bytes = 0;
-  llm_s3_sram_used = 0;
   for (int i = 0; i < nt; i++) {
     const QT *t = ts[i];
     if (t->n_groups > 1 && t->group % 32) continue;   /* groups must start on a chunk */
     if (t->cols > LLM_Q8_MAX_INPUT) continue;
+    if (llm_s3_n == LLM_S3_MAX_TENSORS) { llm_s3_n = first; return LLM_S3_ALLOC_FAILED; }
     LlmS3Tensor *k = &llm_s3_t[llm_s3_n];
     int full = t->group < t->cols ? t->group : t->cols;
     int last = t->cols - (t->n_groups - 1) * t->group;
@@ -340,31 +346,33 @@ static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core, size_t s
     size_t n = llm_s3_tensor_bytes(t, k->cf, k->cl);
     uint8_t *buf = NULL;
 #if defined(__XTENSA__)
-    if (llm_s3_sram_used + n <= sram_bytes) {
+    if (sram + n <= sram_bytes) {
       buf = (uint8_t *)heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      if (buf) llm_s3_sram_used += n;
+      if (buf) sram += n;
     }
 #else
     (void)sram_bytes;
 #endif
     if (!buf) buf = (uint8_t *)alloc(n);
-    if (!buf || ((uintptr_t)buf & 15)) { llm_s3_n = 0; return LLM_S3_ALLOC_FAILED; }
+    if (!buf || ((uintptr_t)buf & 15)) { llm_s3_n = first; return LLM_S3_ALLOC_FAILED; }
     llm_s3_pack(k, buf);
-    llm_s3_bytes += n;
+    bytes += n;
     llm_s3_n++;
     if (t->rows > maxrows) maxrows = t->rows;
   }
   float *ref = (float *)malloc((size_t)maxrows * sizeof(float));
   float *got = (float *)malloc((size_t)maxrows * sizeof(float));
-  if (!ref || !got) { free(ref); free(got); llm_s3_n = 0; return LLM_S3_ALLOC_FAILED; }
+  if (!ref || !got) { free(ref); free(got); llm_s3_n = first; return LLM_S3_ALLOC_FAILED; }
   int bad = 0;
-  for (int i = 0; i < llm_s3_n; i++) bad += llm_s3_check(&llm_s3_t[i], ref, got);
+  for (int i = first; i < llm_s3_n; i++) bad += llm_s3_check(&llm_s3_t[i], ref, got);
   free(ref);
   free(got);
 #if defined(LLM_KV_QUANT) && defined(__XTENSA__)
   bad += llm_s3_kv_check();
 #endif
-  if (bad) { llm_s3_n = 0; return LLM_S3_SELFTEST_FAILED; }
+  if (bad) { llm_s3_n = first; return LLM_S3_SELFTEST_FAILED; }
+  llm_s3_bytes += bytes;
+  llm_s3_sram_used += sram;
 #if defined(__XTENSA__)
   if (dual_core && !llm_s3_worker_h)
     xTaskCreatePinnedToCore(llm_s3_worker, "llm_s3", 4096, NULL, 2, &llm_s3_worker_h, 0);
@@ -377,7 +385,7 @@ static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core, size_t s
 #endif
   m->layer_matvec = llm_s3_matvec;
   m->head_matvec = llm_s3_matvec;
-  return llm_s3_n;
+  return llm_s3_n - first;
 }
 
 #endif
