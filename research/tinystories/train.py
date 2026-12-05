@@ -10,6 +10,7 @@ import time
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from model import Config, TinyLM, make_model
 
@@ -526,6 +527,15 @@ def main():
     ap.add_argument("--vocab", type=int, default=32768)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--dropout", type=float, default=0.0,
+                    help="dropout on attention weights and residual branches, training only")
+    ap.add_argument("--distill-from", default=None,
+                    help="teacher checkpoint (runs/*.pt) to distil from; it must use the "
+                         "same tokenizer")
+    ap.add_argument("--distill-alpha", type=float, default=0.5,
+                    help="weight on the usual loss; the rest goes on matching the teacher")
+    ap.add_argument("--distill-temp", type=float, default=2.0,
+                    help="softmax temperature for matching the teacher")
     args = ap.parse_args()
 
     # Before anything expensive: the tokenizer that produced these bins. Its
@@ -564,6 +574,29 @@ def main():
         print(f"starting from {init}")
     budget = model.param_budget()
     cfg = model.cfg
+    if args.dropout:
+        model.set_dropout(args.dropout)
+        print(f"dropout {args.dropout}")
+
+    # Knowledge distillation (Hinton et al. 2015), after matthewfcarlson/electronic-monk:
+    # besides the right next token, the model learns to match a bigger trained teacher's
+    # whole probability distribution, softened by the temperature.
+    teacher = None
+    if args.distill_from:
+        tck = torch.load(args.distill_from, map_location=device, weights_only=False)
+        if tck.get("tokenizer_sha256") != tok_sha:
+            raise SystemExit(f"{args.distill_from} was trained with a different tokenizer")
+        tcfg = Config(**tck["cfg"])
+        if tcfg.resolved_out_vocab_size != cfg.resolved_out_vocab_size or tcfg.seq_len < args.seq_len:
+            raise SystemExit(f"{args.distill_from} does not fit: output vocabulary "
+                             f"{tcfg.resolved_out_vocab_size}, seq_len {tcfg.seq_len}")
+        teacher = TinyLM(tcfg).to(device)
+        teacher.load_state_dict(tck["state"])
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+        print(f"distilling from {args.distill_from} (d_model {tcfg.d_model}, "
+              f"ffn {tcfg.ffn_hidden}), alpha {args.distill_alpha}, temp {args.distill_temp}")
 
     # No weight decay on 1-D params (norms) or on lookup tables.
     decay, no_decay = [], []
@@ -613,6 +646,14 @@ def main():
             for p in qat_ps:
                 p.data.copy_(fake_int4(p.data))
         logits, loss = model(x, y)
+        if teacher is not None:
+            with torch.no_grad():
+                t_logits, _ = teacher(x)
+            T = args.distill_temp
+            kd = F.kl_div(F.log_softmax(logits / T, dim=-1).flatten(0, -2),
+                          F.log_softmax(t_logits / T, dim=-1).flatten(0, -2),
+                          log_target=True, reduction="batchmean") * T * T
+            loss = args.distill_alpha * loss + (1 - args.distill_alpha) * kd
         if ul_w:
             ul = ul_loss(logits, x, y, *ul_args)
             loss = loss + ul_w * ul
@@ -663,6 +704,10 @@ def main():
             "target_core": args.target_core,
             "fixed_ffn": args.fixed_ffn,
             "seed": args.seed,
+            "dropout": args.dropout,
+            "distill_from": args.distill_from,
+            "distill_alpha": args.distill_alpha if args.distill_from else None,
+            "distill_temp": args.distill_temp if args.distill_from else None,
         },
         "tokenizer_sha256": tok_sha,
         "params": budget,

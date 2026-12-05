@@ -122,6 +122,7 @@ class Attention(nn.Module):
         self.cfg = cfg
         self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
         self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.dropout = 0.0   # on the attention weights, in training only; see set_dropout
 
     def forward(self, x, cos, sin):
         B, T, C = x.shape
@@ -131,7 +132,8 @@ class Attention(nn.Module):
         k = k.view(B, T, H, Dh).transpose(1, 2)
         v = v.view(B, T, H, Dh).transpose(1, 2)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=True,
+                                           dropout_p=self.dropout if self.training else 0.0)
         return self.proj(o.transpose(1, 2).contiguous().view(B, T, C))
 
 
@@ -154,6 +156,7 @@ class Block(nn.Module):
         self.attn = Attention(cfg)
         self.ffn_norm = RMSNorm(cfg.d_model)
         self.ffn = SwiGLU(cfg)
+        self.drop = nn.Dropout(0.0)   # on each residual branch; see set_dropout
         if cfg.uses_per_layer:
             # Gemma 4's Gemma4TextDecoderLayer, minus AltUp: squeeze the hidden
             # state to ple_dim, gate it elementwise *by* the per-layer input,
@@ -165,11 +168,11 @@ class Block(nn.Module):
             self.ple_norm = RMSNorm(cfg.d_model)
 
     def forward(self, x, cos, sin, ple=None):
-        x = x + self.attn(self.attn_norm(x), cos, sin)
-        x = x + self.ffn(self.ffn_norm(x))
+        x = x + self.drop(self.attn(self.attn_norm(x), cos, sin))
+        x = x + self.drop(self.ffn(self.ffn_norm(x)))
         if ple is not None:
             g = F.gelu(self.ple_gate(x))
-            x = x + self.ple_norm(self.ple_proj(g * ple))
+            x = x + self.drop(self.ple_norm(self.ple_proj(g * ple)))
         return x
 
 
@@ -221,6 +224,16 @@ class TinyLM(nn.Module):
         cos, sin = build_rope(cfg.seq_len, cfg.head_dim, cfg.rope_theta, "cpu")
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
+
+    def set_dropout(self, p):
+        """Dropout on the attention weights and on every residual branch, in training only.
+
+        Kept out of Config: it has no weights and does not change the exported model, so
+        checkpoints and their shapes stay as they were. 0 (the default) is a no-op.
+        """
+        for block in self.blocks:
+            block.attn.dropout = p
+            block.drop.p = p
 
     def _init(self, m):
         if isinstance(m, nn.Linear):
