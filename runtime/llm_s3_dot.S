@@ -204,3 +204,47 @@ llm_s3_dot_s4:
 .Ldot_done:
     retw.n
 .size llm_s3_dot_s4,.-llm_s3_dot_s4
+
+/* Attention-cache dot products for llm.h's LLM_KV_QUANT path (its LLM_DOT_S8V and
+ * LLM_DOT_S16V), over whole 16-byte vectors, exact.
+ *
+ *   int32_t llm_s3_dot_s8v (const int8_t  *a, const int8_t  *b, uint32_t nvec);
+ *   int64_t llm_s3_dot_s16v(const int16_t *a, const int16_t *b, uint32_t nvec);
+ *
+ * a and b 16-byte aligned. The s16 sum is read back from all 40 bits of ACCX and
+ * sign-extended: exact while it fits, which llm_s3.h ensures by using it only for
+ * nvec <= 64 (512 int16 pairs, |sum| < 2^39). */
+.section .iram1,"ax"
+.align 4
+.global llm_s3_dot_s8v
+.type llm_s3_dot_s8v,@function
+llm_s3_dot_s8v:
+    entry a1,16
+    ee.zero.accx
+    loopnez a4,.Ls8v_end
+    ee.vld.128.ip q0,a2,16
+    ee.vld.128.ip q1,a3,16
+    ee.vmulas.s8.accx q0,q1
+.Ls8v_end:
+    rur.accx_0 a2
+    retw.n
+.size llm_s3_dot_s8v,.-llm_s3_dot_s8v
+
+.section .iram1,"ax"
+.align 4
+.global llm_s3_dot_s16v
+.type llm_s3_dot_s16v,@function
+llm_s3_dot_s16v:
+    entry a1,16
+    ee.zero.accx
+    loopnez a4,.Ls16v_end
+    ee.vld.128.ip q0,a2,16
+    ee.vld.128.ip q1,a3,16
+    ee.vmulas.s16.accx q0,q1
+.Ls16v_end:
+    rur.accx_0 a2
+    rur.accx_1 a3
+    slli a3,a3,24               /* bits 32..39 -> sign-extended high word */
+    srai a3,a3,24
+    retw.n
+.size llm_s3_dot_s16v,.-llm_s3_dot_s16v

@@ -18,6 +18,10 @@
  * (matvec_q8_range). Any difference and init leaves the hooks alone and returns
  * LLM_S3_SELFTEST_FAILED.
  *
+ * With LLM_KV_QUANT (llm.h's quantised attention cache), the cache's two dot products run
+ * on the vector unit too, and with dual_core the heads of each layer are split across
+ * both cores. Include this file before llm.h then, so llm.h picks up the kernels.
+ *
  * The output equals llm.h built with LLM_INT8_ACT: activations are quantised to int8
  * once per matvec, exactly as quantize_act does. It differs slightly from the default
  * float-activation path (matvec_q).
@@ -30,6 +34,17 @@
  */
 #ifndef LLM_S3_H
 #define LLM_S3_H
+
+#if defined(LLM_KV_QUANT) && defined(__XTENSA__)
+#if defined(LLM_H) && !defined(LLM_DOT_S8V)
+#error "with LLM_KV_QUANT, include llm_s3.h before llm.h"
+#endif
+#include <stdint.h>
+static int32_t llm_s3_kv_dot8(const int8_t *a, const int8_t *b, int nvec);
+static int64_t llm_s3_kv_dot16(const int16_t *a, const int16_t *b, int nvec);
+#define LLM_DOT_S8V llm_s3_kv_dot8
+#define LLM_DOT_S16V llm_s3_kv_dot16
+#endif
 
 #include "llm.h"
 
@@ -46,6 +61,8 @@ void llm_s3_dot96_s4(const uint8_t *w, const int8_t *x, int32_t *out, uint32_t r
 void llm_s3_dot128_s4(const uint8_t *w, const int8_t *x, int32_t *out, uint32_t rows);
 void llm_s3_dot_s4(const uint8_t *w, const int8_t *x, int32_t *out, uint32_t rows,
                    uint32_t chunks);
+int32_t llm_s3_dot_s8v(const int8_t *a, const int8_t *b, uint32_t nvec);
+int64_t llm_s3_dot_s16v(const int16_t *a, const int16_t *b, uint32_t nvec);
 #ifdef __cplusplus
 }
 #endif
@@ -159,6 +176,39 @@ static const LlmS3Tensor *llm_s3_find(const QT *t) {
   return NULL;
 }
 
+/* ---- attention-cache dot products ------------------------------------------------------ */
+#if defined(LLM_KV_QUANT) && defined(__XTENSA__)
+/* The vector kernels need 16-byte aligned rows, which an odd seq_len breaks for the
+ * transposed values, and the s16 sum is exact only up to 64 vectors: anything else takes
+ * llm.h's scalar reference. */
+static int32_t llm_s3_kv_dot8(const int8_t *a, const int8_t *b, int nvec) {
+  if (((uintptr_t)a | (uintptr_t)b) & 15) return llm_dot_s8v_scalar(a, b, nvec);
+  return llm_s3_dot_s8v(a, b, (uint32_t)nvec);
+}
+static int64_t llm_s3_kv_dot16(const int16_t *a, const int16_t *b, int nvec) {
+  if ((((uintptr_t)a | (uintptr_t)b) & 15) || nvec > 64) return llm_dot_s16v_scalar(a, b, nvec);
+  return llm_s3_dot_s16v(a, b, (uint32_t)nvec);
+}
+
+/* Both kernels against the scalar reference on extreme and mixed values. */
+static int llm_s3_kv_check(void) {
+  static int8_t a8[64] __attribute__((aligned(16))), b8[64] __attribute__((aligned(16)));
+  static int16_t a16[512] __attribute__((aligned(16))), b16[512] __attribute__((aligned(16)));
+  for (int i = 0; i < 64; i++) {
+    a8[i] = (int8_t)((i % 3 == 0) ? 127 : (i % 3 == 1) ? -127 : i * 37 - 90);
+    b8[i] = (int8_t)((i % 5 == 0) ? -127 : i * 11 - 60);
+  }
+  for (int i = 0; i < 512; i++) {
+    a16[i] = (int16_t)((i % 4 == 0) ? 32767 : (i % 4 == 1) ? -32767 : i * 251 - 30000);
+    b16[i] = (int16_t)((i % 7 == 0) ? 32767 : 32767 - i * 13);
+  }
+  int bad = 0;
+  for (int n = 1; n <= 4; n++) bad += llm_s3_dot_s8v(a8, b8, n) != llm_dot_s8v_scalar(a8, b8, n);
+  for (int n = 1; n <= 64; n++) bad += llm_s3_dot_s16v(a16, b16, n) != llm_dot_s16v_scalar(a16, b16, n);
+  return bad;
+}
+#endif
+
 /* ---- the hook, with an optional second core ------------------------------------------ */
 #if defined(__XTENSA__)
 static TaskHandle_t llm_s3_worker_h, llm_s3_caller_h;
@@ -166,15 +216,43 @@ static const LlmS3Tensor *llm_s3_job_k;
 static float llm_s3_job_xs;
 static float *llm_s3_job_y;
 static int llm_s3_job_split;
+#if defined(LLM_KV_QUANT)
+static Model *llm_s3_job_m;             /* non-NULL: the job is attention, not a matvec */
+static Scratch *llm_s3_job_s;
+static int llm_s3_job_l, llm_s3_job_pos;
+#endif
 
 static void llm_s3_worker(void *arg) {
   (void)arg;
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#if defined(LLM_KV_QUANT)
+    if (llm_s3_job_m) {
+      Scratch *s = llm_s3_job_s;
+      llm_attend_heads(llm_s3_job_m, s, llm_s3_job_l, llm_s3_job_pos, 0, llm_s3_job_split,
+                       s->q8b, s->w16b, s->scoresb);
+      xTaskNotifyGive(llm_s3_caller_h);
+      continue;
+    }
+#endif
     llm_s3_range(llm_s3_job_k, llm_s3_xq, llm_s3_job_xs, llm_s3_job_y, 0, llm_s3_job_split);
     xTaskNotifyGive(llm_s3_caller_h);
   }
 }
+
+#if defined(LLM_KV_QUANT)
+/* llm.h's attn_heads hook: the worker takes the first half of the heads with the second
+ * set of temporaries, this core the rest. Heads write separate slices of s->att. */
+static void llm_s3_attn_par(Model *m, Scratch *s, int l, int pos) {
+  int H = m->c.n_heads;
+  llm_s3_caller_h = xTaskGetCurrentTaskHandle();
+  llm_s3_job_m = m; llm_s3_job_s = s; llm_s3_job_l = l; llm_s3_job_pos = pos;
+  llm_s3_job_split = H / 2;
+  xTaskNotifyGive(llm_s3_worker_h);
+  llm_attend_heads(m, s, l, pos, H / 2, H, s->q8, s->w16, s->scores);
+  ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+}
+#endif
 #endif
 
 static void llm_s3_matvec(const QT *t, const float *x, float *y) {
@@ -185,6 +263,9 @@ static void llm_s3_matvec(const QT *t, const float *x, float *y) {
 #if defined(__XTENSA__)
   if (llm_s3_worker_h && t->rows >= 128) {        /* top half here, bottom half on core 0 */
     llm_s3_caller_h = xTaskGetCurrentTaskHandle();
+#if defined(LLM_KV_QUANT)
+    llm_s3_job_m = NULL;
+#endif
     llm_s3_job_k = k; llm_s3_job_xs = xs; llm_s3_job_y = y; llm_s3_job_split = t->rows / 2;
     xTaskNotifyGive(llm_s3_worker_h);
     llm_s3_range(k, llm_s3_xq, xs, y, llm_s3_job_split, t->rows);
@@ -264,10 +345,17 @@ static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core) {
   for (int i = 0; i < llm_s3_n; i++) bad += llm_s3_check(&llm_s3_t[i], ref, got);
   free(ref);
   free(got);
+#if defined(LLM_KV_QUANT) && defined(__XTENSA__)
+  bad += llm_s3_kv_check();
+#endif
   if (bad) { llm_s3_n = 0; return LLM_S3_SELFTEST_FAILED; }
 #if defined(__XTENSA__)
   if (dual_core && !llm_s3_worker_h)
     xTaskCreatePinnedToCore(llm_s3_worker, "llm_s3", 4096, NULL, 2, &llm_s3_worker_h, 0);
+#if defined(LLM_KV_QUANT)
+  /* Needs the second set of temporaries llm_kv_quant_bind sets up. */
+  if (llm_s3_worker_h) m->attn_heads = llm_s3_attn_par;
+#endif
 #else
   (void)dual_core;
 #endif
