@@ -119,6 +119,13 @@ def main():
     ap.add_argument("--tokenizer", required=True,
                     help="tokenizer this checkpoint was trained with; its size "
                          "becomes output_vocab")
+    ap.add_argument("--group", type=int, default=GROUP,
+                    help="weights per 4-bit scale. Smaller keeps more accuracy for a "
+                         "model trained without ESP32AI_QAT_STEPS, at 2 bytes per group "
+                         "more flash; a multiple of 32 keeps the S3 kernels usable")
+    ap.add_argument("--table-group", type=int, default=None,
+                    help="group for the per-layer embedding table, the largest tensor; "
+                         "default: --group")
     ap.add_argument("--allow-unverified-tokenizer", action="store_true",
                     help="export from a checkpoint that records no tokenizer hash")
     args = ap.parse_args()
@@ -163,11 +170,13 @@ def main():
     # Reconstruct a dequantized state dict to drive the golden forward.
     dq_sd = {k: v.clone() for k, v in sd.items()}
     blobs = []
+    table_group = args.table_group or args.group
     for name, t, quant in plan:
         if quant:
-            packed, scales, dq = quant_pack(t)
+            g = table_group if name == "ple_table.weight" else args.group
+            packed, scales, dq = quant_pack(t, g)
             dq_sd[name] = dq
-            blobs.append(("Q", name, t.shape, packed, scales))
+            blobs.append(("Q", name, t.shape, packed, scales, g))
         else:
             blobs.append(("F", name, t.shape, t.contiguous().numpy().astype(np.float32), None))
 
@@ -197,14 +206,14 @@ def main():
         f.write(struct.pack("<IIII", MAGIC, FORMAT_VERSION, HEADER_BYTES, flags))
         f.write(struct.pack("<II", cfg.vocab_size, out_vocab))
         for v in [cfg.d_model, cfg.n_layers, cfg.n_heads,
-                  cfg.ffn_hidden, cfg.ple_dim, cfg.seq_len, GROUP]:
+                  cfg.ffn_hidden, cfg.ple_dim, cfg.seq_len, args.group]:
             f.write(struct.pack("<i", v))
         f.write(struct.pack("<f", cfg.rope_theta))
         for entry in blobs:
             kind = entry[0]
             if kind == "Q":
-                _, _, _, packed, scales = entry
-                f.write(struct.pack("<i", GROUP))   # per-tensor group
+                _, _, _, packed, scales, g = entry
+                f.write(struct.pack("<i", g))       # per-tensor group
                 f.write(packed.tobytes())           # ragged int4 codes
                 f.write(scales.tobytes())           # fp16 scales
             else:

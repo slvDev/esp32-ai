@@ -195,13 +195,15 @@ def lines_loss(logits, x, y, qty, rep, nl, ids):
     return -torch.log1p(-lp.exp().clamp(max=1 - 1e-6)).mean()
 
 
-# ESP32AI_QAT_STEPS=<n>: quantisation-aware training for the last n steps. Each step runs
+# ESP32AI_QAT_STEPS=<n>: quantisation-aware training for the last n steps (default 300, or
+# every step of a shorter run; 0 turns it off). Each step runs
 # forward and backward with the weights rounded as export.py rounds them for the device
 # (symmetric int4, -7..7, one fp16 scale per 128 weights along a row), and applies the
 # update to the full-precision weights (a straight-through estimator). The model learns
 # weights that keep working after the 4-bit export, and the drinks it writes for the
 # sequence-level penalties come from the device-like model.
-QAT_GROUP = 128
+# ESP32AI_QAT_GROUP=<n> (default 128) must match export.py --group.
+QAT_GROUP = int(os.environ.get("ESP32AI_QAT_GROUP", "128"))
 QAT_NAMES = ("tok_emb.weight", "ple_model_proj.weight", "ple_table.weight", "attn.qkv.weight",
              "attn.proj.weight", "ffn.gate.weight", "ffn.up.weight", "ffn.down.weight",
              "ple_gate.weight", "ple_proj.weight")
@@ -623,7 +625,7 @@ def main():
     sq_every = int(os.environ.get("ESP32AI_UL_SEQ_EVERY", "4"))
     ln_args = lines_setup(tok_path, args.vocab) if ln_w or sq_w else None
     sq_drinks = sq_repeats = sq_borrowed = 0
-    qat_steps = int(os.environ.get("ESP32AI_QAT_STEPS", "0"))
+    qat_steps = min(int(os.environ.get("ESP32AI_QAT_STEPS", "300")), args.steps)
     qat_ps = qat_params(model) if qat_steps else []
     if qat_steps:
         print(f"quantisation-aware training: last {qat_steps} steps, {len(qat_ps)} tensors")

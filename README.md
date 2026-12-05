@@ -6,9 +6,10 @@
 </p>
 
 > **About this fork.** This is a fork of [slvDev/esp32-ai](https://github.com/slvDev/esp32-ai)
-> at commit `52ebcbb`, with training options added to `research/tinystories/train.py` for
-> a set of small on-device apps for the M5Stack CoreS3. Every option is an environment
-> variable and off by default, so the script trains TinyStories as before.
+> at commit `52ebcbb`, with training options added to `research/tinystories/train.py` and
+> speed-ups added to the runtime, for a set of small on-device apps for the M5Stack CoreS3.
+> Every training option is off by default except `ESP32AI_QAT_STEPS`, which now trains the
+> last 300 steps with 4-bit weights (set it to 0 to train TinyStories exactly as before).
 >
 > | Option | What it does | Used by |
 > |---|---|---|
@@ -22,7 +23,15 @@
 > | `ESP32AI_UL_LINES` | Penalise an ingredient line that repeats an earlier one | cocktails |
 > | `ESP32AI_UL_SEQ`, `ESP32AI_UL_SEQ_EVERY` | Penalise repeats in drinks the model writes itself | cocktails |
 > | `ESP32AI_UL_NAMES`, `ESP32AI_CLASSICS` | Penalise a drink named after a classic it doesn't match | cocktails |
-> | `ESP32AI_QAT_STEPS` | Train the last steps with weights rounded to 4 bits as the export does | cocktails, Bard Lite |
+> | `ESP32AI_QAT_STEPS`, `ESP32AI_QAT_GROUP` | Train the last steps (default 300) with weights rounded to 4 bits as the export does | cocktails, Bard Lite |
+> | `--dropout` | Dropout on attention and residual branches, in training only | |
+> | `--distill-from`, `--distill-alpha`, `--distill-temp` | Learn from a bigger teacher model's outputs too | |
+>
+> On the ESP32-S3, `runtime/llm_s3.h` runs the model on the chip's vector instructions, and
+> `runtime/llm.h` gains a quantised attention cache, a prompt helper and a fast top-k
+> sampler. Together they take Bard Lite's model from 95 to 44 ms per token with no
+> measurable loss in quality. How to use them, and what each one gains, is in
+> [`runtime/README.md`](runtime/README.md).
 >
 > The apps: [Recipe Maker](https://github.com/justinmclean/esp32-recipe-maker),
 > [Sprite Maker](https://github.com/justinmclean/esp32-sprite-maker),
