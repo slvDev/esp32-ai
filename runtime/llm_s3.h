@@ -9,7 +9,8 @@
  *   #include "llm_s3.h"         // and put llm_s3_dot.S next to it
  *   ...
  *   llm_load(base, &model);
- *   int n = llm_s3_init(&model, NULL, 1);   // NULL: 16-byte aligned PSRAM; 1: both cores
+ *   int n = llm_s3_init(&model, NULL, 1, 96 * 1024);
+ *       // NULL: 16-byte aligned PSRAM; 1: both cores; up to 96 KB of weights in internal RAM
  *   if (n < 0) ...                          // hooks untouched, the scalar path still runs
  *
  * At init every tensor (the core ones and the output head) is restaged from the model's
@@ -82,6 +83,7 @@ typedef struct {
 static LlmS3Tensor llm_s3_t[LLM_S3_MAX_TENSORS];
 static int llm_s3_n;
 static size_t llm_s3_bytes;             /* packed weights + scales, after init */
+static size_t llm_s3_sram_used;         /* of which in internal RAM */
 /* Activations for the matvec in flight, 16-byte aligned; the extra 32 bytes keep the
  * kernels' reads of a padded last chunk inside the buffer. Padded columns have zero
  * weights, so whatever those bytes hold adds nothing. */
@@ -305,9 +307,13 @@ static int llm_s3_check(const LlmS3Tensor *k, float *ref, float *got) {
 
 /* Restage, self-test and hook in every core tensor and the output head. alloc must return
  * 16-byte aligned memory (NULL: PSRAM). dual_core starts a worker task on core 0 that
- * takes half the rows of each matvec of 128 rows or more. Returns the number of tensors
- * now on the SIMD path, or a negative LLM_S3_* code with the hooks untouched. */
-static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core) {
+ * takes half the rows of each matvec of 128 rows or more. sram_bytes lets up to that many
+ * bytes of packed weights go in internal RAM instead, which is faster than PSRAM: every
+ * weight is read once per token, so any byte moved saves the same, and tensors are placed
+ * first come, first served until the budget or the free RAM runs out. Leave the app the
+ * internal RAM it needs. Returns the number of tensors now on the SIMD path, or a negative
+ * LLM_S3_* code with the hooks untouched. */
+static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core, size_t sram_bytes) {
   if (!alloc) alloc = llm_s3_default_alloc;
   const QT *ts[LLM_S3_MAX_TENSORS];
   int nt = 0, maxrows = 0;
@@ -320,6 +326,7 @@ static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core) {
   ts[nt++] = &m->out_head;
   llm_s3_n = 0;
   llm_s3_bytes = 0;
+  llm_s3_sram_used = 0;
   for (int i = 0; i < nt; i++) {
     const QT *t = ts[i];
     if (t->n_groups > 1 && t->group % 32) continue;   /* groups must start on a chunk */
@@ -331,7 +338,16 @@ static int llm_s3_init(Model *m, void *(*alloc)(size_t), int dual_core) {
     k->cf = (full + 31) / 32;
     k->cl = (last + 31) / 32;
     size_t n = llm_s3_tensor_bytes(t, k->cf, k->cl);
-    uint8_t *buf = (uint8_t *)alloc(n);
+    uint8_t *buf = NULL;
+#if defined(__XTENSA__)
+    if (llm_s3_sram_used + n <= sram_bytes) {
+      buf = (uint8_t *)heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      if (buf) llm_s3_sram_used += n;
+    }
+#else
+    (void)sram_bytes;
+#endif
+    if (!buf) buf = (uint8_t *)alloc(n);
     if (!buf || ((uintptr_t)buf & 15)) { llm_s3_n = 0; return LLM_S3_ALLOC_FAILED; }
     llm_s3_pack(k, buf);
     llm_s3_bytes += n;

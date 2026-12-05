@@ -662,7 +662,9 @@ static void llm_attend_heads(Model *m, Scratch *s, int l, int pos, int h0, int h
   do { if ((m)->layer_matvec) (m)->layer_matvec((t), (x), (y)); \
        else MATVEC((t), (x), (y)); } while (0)
 
-static void llm_forward(Model *m, int token, int pos, Scratch *s) {
+/* want_logits 0 runs every layer, so the token's keys and values are cached, but skips
+ * the final norm and the output head: for prompt tokens whose scores nobody reads. */
+static void llm_forward_ex(Model *m, int token, int pos, Scratch *s, int want_logits) {
   int D = m->c.dim, L = m->c.n_layers, P = m->c.ple_dim, F = m->c.ffn;
   int H = m->c.n_heads, Dh = D / H, S = m->c.seq_len;
 #ifdef LLM_PROFILE
@@ -800,6 +802,7 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
 #endif
   }
 
+  if (!want_logits) return;
   rmsnorm(s->x, m->out_norm, D, s->x);
   // output head: logits[v] = dot(out_head_row[v], x). out_head is tok_emb when
   // the model ties them, and a separate tensor when it does not.
@@ -809,6 +812,62 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
   s->profile.head_us += (uint64_t)LLM_PROFILE_NOW() - profile_t1;
   s->profile.calls++;
 #endif
+}
+
+static void llm_forward(Model *m, int token, int pos, Scratch *s) {
+  llm_forward_ex(m, token, pos, s, 1);
+}
+
+/* ---- sampling ---------------------------------------------------------------
+ * Top-k with a temperature: keep the k highest of n logits, softmax them at temp and
+ * pick one using r, a uniform random number in [0, 1). The k are kept in a min-heap, so
+ * a logit costs one compare unless it beats the smallest kept, instead of a scan of all
+ * k. temp <= 0 or k <= 1 is greedy. k above LLM_TOP_K_MAX is clamped. Not reentrant. */
+#ifndef LLM_TOP_K_MAX
+#define LLM_TOP_K_MAX 256
+#endif
+static int llm_sample_top_k(const float *logits, int n, int k, float temp, float r) {
+  if (temp <= 0.f || k <= 1) {
+    int best = 0;
+    for (int v = 1; v < n; v++) if (logits[v] > logits[best]) best = v;
+    return best;
+  }
+  static int heap[LLM_TOP_K_MAX];
+  static float p[LLM_TOP_K_MAX];
+  if (k > LLM_TOP_K_MAX) k = LLM_TOP_K_MAX;
+  if (k > n) k = n;
+  int m = 0;
+  for (int v = 0; v < n; v++) {
+    float x = logits[v];
+    int i;
+    if (m < k) {                                   /* fill: sift the new entry up */
+      i = m++;
+      while (i > 0 && logits[heap[(i - 1) / 2]] > x) { heap[i] = heap[(i - 1) / 2]; i = (i - 1) / 2; }
+    } else if (x > logits[heap[0]]) {              /* replace the smallest: sift down */
+      i = 0;
+      for (;;) {
+        int c = 2 * i + 1;
+        if (c >= k) break;
+        if (c + 1 < k && logits[heap[c + 1]] < logits[heap[c]]) c++;
+        if (logits[heap[c]] >= x) break;
+        heap[i] = heap[c]; i = c;
+      }
+    } else continue;
+    heap[i] = v;
+  }
+  float mx = logits[heap[0]], sum = 0.f;
+  for (int i = 1; i < k; i++) if (logits[heap[i]] > mx) mx = logits[heap[i]];
+  for (int i = 0; i < k; i++) { p[i] = expf((logits[heap[i]] - mx) / temp); sum += p[i]; }
+  r *= sum;
+  for (int i = 0; i < k; i++) { r -= p[i]; if (r <= 0.f) return heap[i]; }
+  return heap[k - 1];
+}
+
+/* One token of a prompt. Only the last prompt token's scores are read, so the others skip
+ * the output head (after msb-msb/esp32-ai's PREFILL_SKIP). The cache and the last token's
+ * logits are exactly what llm_forward gives. */
+static inline void llm_forward_prompt(Model *m, int token, int pos, Scratch *s, int last) {
+  llm_forward_ex(m, token, pos, s, last);
 }
 
 #endif
