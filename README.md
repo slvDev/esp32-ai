@@ -31,8 +31,15 @@
 > On the ESP32-S3, `runtime/llm_s3.h` runs the model on the chip's vector instructions, and
 > `runtime/llm.h` gains a quantised attention cache, multi-query attention, a prompt helper
 > and a fast top-k sampler. Together they take Bard Lite's model from 95 to 44 ms per token
-> with no measurable loss in quality, and a model trained with `--kv-heads 1` to 37. How to use them, and what each one gains, is in
-> [`runtime/README.md`](runtime/README.md).
+> with no measurable loss in quality, and a model trained with `--kv-heads 1` to 37. How to
+> use them, and what each one gains, is in [`runtime/README.md`](runtime/README.md).
+>
+> For convolutional networks, which run on Espressif's ESP-DL instead, `src/espdl.py` has
+> layers that train with ESP-DL's 8-bit rounding, `conv3`, which splits any 3x3 layer too
+> big for the chip's 32 KB data cache into depthwise and pointwise parts as in MobileNet
+> (28 to 4.6 seconds a butterfly in
+> [esp32-diffusion](https://github.com/justinmclean/esp32-diffusion)), and `export_espdl`,
+> which writes the `.espdl` file through ESP-PPQ (`uv sync --extra espdl`).
 >
 > The apps: [Recipe Maker](https://github.com/justinmclean/esp32-recipe-maker),
 > [Sprite Maker](https://github.com/justinmclean/esp32-sprite-maker),
