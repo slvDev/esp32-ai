@@ -97,14 +97,15 @@ only this `llm.h`: buffers sized for a 4-head model are big enough.
 Three Bard-shaped models, trained identically on Bard Lite's data, measured on the
 board with two cores and the quantised cache, over all 256 positions:
 
-| Key/value heads | Held-out loss, 4-bit | ms/token | + 176 KB internal RAM | Last quarter of the context |
+| Key/value heads | Held-out loss, 4-bit, mean of 3 seeds | ms/token | + 176 KB internal RAM | Last quarter of the context |
 |---|---|---|---|---|
-| 4 (the default) | 3.968 | 51.5 | 45.0 | 61.7 |
-| 2 | 3.966 | 48.5 | 42.0 | 59.3 |
-| 1 | 3.933 | 43.4 | 36.8 | 48.0 |
+| 4 (the default) | 4.018 | 51.5 | 45.0 | 61.7 |
+| 2 | 4.028 | 48.5 | 42.0 | 59.3 |
+| 1 | 4.011 | 43.4 | 36.8 | 48.0 |
 
-Multi-query lost nothing in quality here (one training run each), and the later in the
-context, the more time it saves.
+The loss moved by up to 0.13 between seeds of the same setting, far more than between the
+settings, so multi-query cost nothing measurable in quality. The later in the context,
+the more time it saves.
 
 ## Prompts
 
