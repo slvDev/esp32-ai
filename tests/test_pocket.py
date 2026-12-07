@@ -140,7 +140,11 @@ def test_persistent_internet_sharing_contract():
     assert 'WiFi.setAutoReconnect(true)' in source
     assert 'WiFi.reconnect()' in source
     assert 'enableNAPT(true)' in router and 'enableNAPT(false)' in router
-    assert 'sender == router_resolver && port == 53' in router
+    assert 'router_fallback_resolver(8,8,8,8)' in router
+    assert 'WiFi.AP.dnsIP(1, router_fallback_resolver)' in router
+    assert 'dnsRetries' in source
+    assert 'esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20)' in source
+    assert 'sender == router_resolver || sender == router_fallback_resolver' in router
     assert 'stop_sharing()' in router
     assert 'type="checkbox"' in ui and 'shareInternet' in ui
 

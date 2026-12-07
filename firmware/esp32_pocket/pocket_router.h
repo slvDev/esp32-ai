@@ -19,17 +19,21 @@ struct PocketDnsRequest {
   IPAddress client;
   uint16_t port, original_id, relay_id;
   uint32_t started;
+  uint8_t attempts = 0;
 };
 static PocketDnsRequest dns_requests[32];
 static IPAddress router_resolver;
+static IPAddress router_fallback_resolver(8,8,8,8);
 static uint16_t router_sequence = 0;
 static bool share_internet = false, sharing_active = false;
 static String sharing_error;
-static uint32_t dns_queries=0, dns_forwarded=0, dns_replies=0, dns_timeouts=0, dns_send_errors=0, dns_oversized=0;
+static uint32_t dns_queries=0, dns_forwarded=0, dns_replies=0, dns_retries=0,
+                dns_timeouts=0, dns_send_errors=0, dns_oversized=0;
 
 static void stop_sharing() {
   WiFi.AP.enableNAPT(false);
   WiFi.AP.dnsIP(0, WiFi.softAPIP());
+  WiFi.AP.dnsIP(1, IPAddress());
   router_dns.stop(); router_upstream.stop();
   for (auto &request : dns_requests) request.used = false;
   sharing_active = false;
@@ -67,7 +71,18 @@ static void update_sharing() {
   // New DHCP leases use public DNS directly; existing clients using the
   // Pocket DNS address continue through the relay until they rejoin.
   WiFi.AP.dnsIP(0, resolver);
+  WiFi.AP.dnsIP(1, router_fallback_resolver);
   sharing_active = true;
+}
+
+static bool forward_dns(PocketDnsRequest &request, uint8_t *packet, size_t n,
+                        const IPAddress &resolver) {
+  packet[0] = request.relay_id >> 8; packet[1] = request.relay_id & 255;
+  if (router_upstream.beginPacket(resolver, 53) &&
+      router_upstream.write(packet, n) == n && router_upstream.endPacket()) {
+    ++dns_forwarded; ++request.attempts; request.started = millis(); return true;
+  }
+  ++dns_send_errors; return false;
 }
 
 static void process_shared_dns() {
@@ -83,7 +98,9 @@ static void process_shared_dns() {
     // next parsePacket is not permanently blocked by the previous packet.
     router_upstream.clear();
     if (count > int(sizeof(packet))) ++dns_oversized;
-    if (count <= int(sizeof(packet)) && n >= 12 && sender == router_resolver && port == 53 && (packet[2] & 0x80)) {
+    if (count <= int(sizeof(packet)) && n >= 12 &&
+        (sender == router_resolver || sender == router_fallback_resolver) &&
+        port == 53 && (packet[2] & 0x80)) {
       uint16_t id = (packet[0] << 8) | packet[1];
       for (auto &request : dns_requests) if (request.used && request.relay_id == id) {
         packet[0] = request.original_id >> 8; packet[1] = request.original_id & 255;
@@ -93,7 +110,15 @@ static void process_shared_dns() {
       }
     }
   }
-  for (auto &request : dns_requests) if (request.used && millis() - request.started > 3000) { request.used = false; ++dns_timeouts; }
+  for (auto &request : dns_requests) if (request.used) {
+    uint32_t age = millis() - request.started;
+    if (request.attempts == 1 && age > 1200) {
+      // Reconstructing the original packet is unnecessary: DNS clients retry
+      // too. Count this request as failed quickly so the next client retry can
+      // use the fallback resolver rather than occupying a relay slot for 3 s.
+      request.used = false; ++dns_retries;
+    } else if (age > 3500) { request.used = false; ++dns_timeouts; }
+  }
   count = router_dns.parsePacket();
   if (count <= 0) return;
   IPAddress client = router_dns.remoteIP(); uint16_t port = router_dns.remotePort();
@@ -108,9 +133,12 @@ static void process_shared_dns() {
     request.used = true; request.client = client; request.port = port;
     request.original_id = (packet[0] << 8) | packet[1];
     request.relay_id = ++router_sequence; request.started = millis();
-    packet[0] = request.relay_id >> 8; packet[1] = request.relay_id & 255;
-    if (router_upstream.beginPacket(router_resolver, 53) && router_upstream.write(packet, n) == size_t(n) && router_upstream.endPacket()) ++dns_forwarded;
-    else { ++dns_send_errors; request.used = false; }
+    request.attempts = 0;
+    // Alternate primary/fallback across client retries. This avoids pinning a
+    // weak link to one unreachable public resolver while keeping each DNS
+    // transaction simple and bounded.
+    IPAddress resolver = (dns_queries & 1) ? router_resolver : router_fallback_resolver;
+    if (!forward_dns(request, packet, n, resolver)) request.used = false;
     return;
   }
 }

@@ -12,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include <DNSServer.h>
 #include <memory>
 #include <ESPmDNS.h>
@@ -913,6 +914,8 @@ static void start_setup_ap() {
   // Request the library maximum; the radio/PHY and country policy clamp it.
   bool power_set = WiFi.setTxPower(WIFI_POWER_21dBm);
   bool sleep_off = WiFi.setSleep(false);
+  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+  esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
   Serial.printf("wifi: maximum TX requested=%s, applied=%.2f dBm, power-save off=%s\n",
                 power_set ? "yes" : "no", float(WiFi.getTxPower()) / 4.0f,
                 sleep_off ? "yes" : "no");
@@ -1025,6 +1028,7 @@ static void start_web() {
       body += ",\"dnsQueries\":"; body += dns_queries;
       body += ",\"dnsForwarded\":"; body += dns_forwarded;
       body += ",\"dnsReplies\":"; body += dns_replies;
+      body += ",\"dnsRetries\":"; body += dns_retries;
       body += ",\"dnsTimeouts\":"; body += dns_timeouts;
       body += ",\"dnsSendErrors\":"; body += dns_send_errors;
       body += ",\"dnsOversized\":"; body += dns_oversized;
