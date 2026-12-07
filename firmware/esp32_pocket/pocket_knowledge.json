@@ -1,0 +1,209 @@
+{
+  "schema": 1,
+  "version": "2026.09",
+  "entries": [
+    {
+      "id": "betman-purpose",
+      "title": "What BETMAN is",
+      "jurisdiction": "ALL",
+      "keywords": ["betman", "racingos", "pocket", "platform"],
+      "answer": "BETMAN is racing intelligence, not a tipping service. It combines market movement, form, data, models, pedigree and race context to help a punter make a better decision. A signal is evidence to investigate, not a guarantee."
+    },
+    {
+      "id": "signal-win",
+      "title": "WIN signal",
+      "jurisdiction": "ALL",
+      "keywords": ["win signal", "model winner", "win bet"],
+      "answer": "A WIN signal identifies a runner the BETMAN model rates as a leading win chance. Compare model probability with market-implied probability, then check price, freshness, scratches, track conditions and race shape before acting."
+    },
+    {
+      "id": "signal-ew",
+      "title": "Each-way signal",
+      "jurisdiction": "ALL",
+      "keywords": ["each way", "each-way", "ew signal", "place price"],
+      "answer": "An EW signal highlights a runner whose win and place profile may justify splitting the stake between win and place. Confirm the live place terms, field size and deductions because each-way economics change with the market."
+    },
+    {
+      "id": "signal-long",
+      "title": "LONG signal",
+      "jurisdiction": "ALL",
+      "keywords": ["long signal", "long odds", "roughie", "outsider"],
+      "answer": "BETMAN LONG is a runner at $8 or greater with a HOT or SOLID form profile. In Hong Kong, the long-price reference can be surfaced independently because the market and field structure differ. LONG means worth investigating at the price, not most likely winner."
+    },
+    {
+      "id": "market-backing",
+      "title": "Market backing",
+      "jurisdiction": "ALL",
+      "keywords": ["backed", "backing", "firmed", "shortened", "steam", "late money"],
+      "answer": "A price shortening means the market is assigning the runner a higher implied chance. BETMAN treats roughly 15 percent shortening as late money, 20 percent as a steam move and 30 percent as strong backing. Always check the time window and starting price because the same percentage can mean different money at different prices."
+    },
+    {
+      "id": "market-drift",
+      "title": "Market drift",
+      "jurisdiction": "ALL",
+      "keywords": ["drift", "drifter", "eased", "price out"],
+      "answer": "A drift means the market price has lengthened and implied probability has fallen. It can reflect negative information, weak demand or money arriving for rivals. A drift alone is not proof the horse cannot win; compare it with form, liquidity and the timing of the move."
+    },
+    {
+      "id": "implied-probability",
+      "title": "Implied probability",
+      "jurisdiction": "ALL",
+      "keywords": ["implied probability", "implied chance", "decimal odds", "price probability"],
+      "answer": "For decimal odds, implied probability is 100 divided by the price. A $4.00 quote implies 25 percent before allowing for bookmaker margin. Value exists only when your defensible probability is higher than the market's implied probability by enough to cover uncertainty and margin."
+    },
+    {
+      "id": "edge",
+      "title": "Model edge",
+      "jurisdiction": "ALL",
+      "keywords": ["edge", "value", "overlay", "model probability"],
+      "answer": "Model edge is model win probability minus market-implied probability. BETMAN's reference logic requires a positive, meaningful edge for an inferred odds runner; a small numerical edge can be noise, so confidence, data quality and price freshness matter."
+    },
+    {
+      "id": "form-order",
+      "title": "Reading compact form",
+      "jurisdiction": "NZ/AU/HK",
+      "keywords": ["form line", "compact form", "last starts", "form figures"],
+      "answer": "BETMAN reads compact form newest-first from the right. A zero usually represents a finish of tenth or worse, and x marks a spell or campaign break. Form figures need context: grade, distance, surface, track pattern, margins and run shape can matter more than the finishing number alone."
+    },
+    {
+      "id": "form-hot-solid",
+      "title": "HOT and SOLID form",
+      "jurisdiction": "ALL",
+      "keywords": ["hot form", "solid form", "mixed form", "cold form", "form signal"],
+      "answer": "HOT indicates a strong recent profile; SOLID indicates dependable or competitive recent form; MIXED is inconsistent; COLD is weak recent evidence. These are screening labels, not substitutes for reviewing opposition, conditions and price."
+    },
+    {
+      "id": "track-good",
+      "title": "Good track",
+      "jurisdiction": "NZ/AU/HK",
+      "keywords": ["good track", "good 3", "good 4", "track good"],
+      "answer": "A Good track is a relatively firm turf surface expected to provide fair footing. Good 3 is firmer than Good 4 in Australia and New Zealand. Assess whether a runner has the speed and action for firmer ground and whether the rail position changes the usable width."
+    },
+    {
+      "id": "track-soft",
+      "title": "Soft track",
+      "jurisdiction": "NZ/AU",
+      "keywords": ["soft track", "soft 5", "soft 6", "soft 7"],
+      "answer": "Soft ratings indicate moisture is affecting the turf. As the number rises, the surface is generally more rain-affected. Look for proven wet-track performance, suitable action, fitness, race tempo and whether inside lanes are deteriorating."
+    },
+    {
+      "id": "track-heavy",
+      "title": "Heavy track",
+      "jurisdiction": "NZ/AU",
+      "keywords": ["heavy track", "heavy 8", "heavy 9", "heavy 10", "mudlark"],
+      "answer": "Heavy 8 through Heavy 10 describes severely rain-affected turf, with Heavy 10 the wettest standard rating. Stamina, balance and demonstrated wet ability become more important, but track wear and where races are being won on the day remain critical."
+    },
+    {
+      "id": "synthetic",
+      "title": "Synthetic racing",
+      "jurisdiction": "NZ/AU",
+      "keywords": ["synthetic", "polytrack", "all weather"],
+      "answer": "Synthetic surfaces are designed for more consistent footing than turf, but horses can show strong surface preferences. Give direct synthetic form more weight than assumptions based only on turf or wet-track results."
+    },
+    {
+      "id": "barrier",
+      "title": "Barrier draw",
+      "jurisdiction": "NZ/AU/HK",
+      "keywords": ["barrier", "gate", "draw", "wide draw", "inside draw"],
+      "answer": "Barrier value depends on course, distance, field size, rail position and early speed. An inside draw can save ground but create traffic; a wide draw can cost ground but suit a horse needing clear air. Use track-and-distance evidence rather than a universal inside-good rule."
+    },
+    {
+      "id": "speedmap",
+      "title": "Speed map",
+      "jurisdiction": "ALL",
+      "keywords": ["speed map", "speedmap", "leader", "midfield", "backmarker", "tempo"],
+      "answer": "A speed map estimates where runners may settle. Leaders benefit when left alone; backmarkers generally need genuine tempo and clear running. Maps are scenarios, not certainties, because tactics, the start and rider decisions can change the shape immediately."
+    },
+    {
+      "id": "pace-pressure",
+      "title": "Pace pressure",
+      "jurisdiction": "ALL",
+      "keywords": ["pace pressure", "hot tempo", "slow tempo", "race shape"],
+      "answer": "Several runners competing for the lead can create pressure that weakens leaders and helps finishers. A race without obvious pressure can favour the leader or on-pace runners. Compare the expected tempo with each horse's preferred settling position."
+    },
+    {
+      "id": "weight",
+      "title": "Weight and handicaps",
+      "jurisdiction": "NZ/AU/HK",
+      "keywords": ["weight", "handicap", "claim", "apprentice"],
+      "answer": "Handicap weight aims to equalise runners. More weight can matter most over longer distances, in testing ground or under pressure. Apprentice claims reduce carried weight but must be assessed alongside rider experience, tactics and the horse's racing style."
+    },
+    {
+      "id": "class",
+      "title": "Class movement",
+      "jurisdiction": "NZ/AU/HK",
+      "keywords": ["class rise", "class drop", "grade", "benchmark", "maiden"],
+      "answer": "A class drop can make a runner more competitive, while a rise tests whether recent performance transfers against stronger opposition. Do not read class in isolation: weight changes, pace, distance, track and the strength of the prior race all affect the comparison."
+    },
+    {
+      "id": "distance",
+      "title": "Distance suitability",
+      "jurisdiction": "ALL",
+      "keywords": ["distance", "step up", "drop back", "sprint", "mile", "stayer"],
+      "answer": "Distance suitability combines past performance, racing pattern, pace and pedigree. A step up can help a strong finisher but expose a horse that races too freely; a drop back can sharpen a horse but leave a slow beginner poorly placed."
+    },
+    {
+      "id": "pedigree",
+      "title": "Pedigree evidence",
+      "jurisdiction": "NZ/AU/HK",
+      "keywords": ["pedigree", "sire", "dam", "dam sire", "breeding"],
+      "answer": "Pedigree is most useful when direct evidence is limited, especially for lightly raced horses, new distances or new surfaces. Sire and dam-line patterns can suggest aptitude, but a horse's own performance should progressively outweigh pedigree assumptions."
+    },
+    {
+      "id": "first-up",
+      "title": "First-up and fresh",
+      "jurisdiction": "ALL",
+      "keywords": ["first up", "first-up", "fresh", "resuming", "spell"],
+      "answer": "First-up performance depends on preparation, trial evidence, stable patterns and the horse's history when fresh. Market support can be informative, but fitness uncertainty remains unless the preparation provides strong evidence."
+    },
+    {
+      "id": "second-up",
+      "title": "Second-up",
+      "jurisdiction": "ALL",
+      "keywords": ["second up", "second-up"],
+      "answer": "A second-up runner may improve with race fitness, but some horses peak fresh or regress after a hard return. Compare its second-up record, recovery time, distance change and the effort required first-up."
+    },
+    {
+      "id": "scratchings-deductions",
+      "title": "Scratchings and deductions",
+      "jurisdiction": "NZ/AU/HK",
+      "keywords": ["scratching", "scratched", "deduction", "late scratching"],
+      "answer": "Scratchings can change price, field size, pace and barrier dynamics. Fixed-odds bets may be subject to deductions after a late scratching. Refresh the market and rebuild the race shape before relying on an earlier signal."
+    },
+    {
+      "id": "hong-kong",
+      "title": "Hong Kong context",
+      "jurisdiction": "HK",
+      "keywords": ["hong kong", "sha tin", "happy valley", "hkjc", "hk racing"],
+      "answer": "Hong Kong racing has deep, liquid markets, compressed class structures and highly repeatable course configurations. Happy Valley geometry and Sha Tin surface or course selection matter. Treat local ratings, draw, pace and late market movement as connected evidence."
+    },
+    {
+      "id": "new-zealand",
+      "title": "New Zealand context",
+      "jurisdiction": "NZ",
+      "keywords": ["new zealand", "nz racing", "ellerslie", "te rapa", "riccarton", "trentham"],
+      "answer": "New Zealand form requires careful attention to track rating changes, travel, field strength and regional meeting quality. Weather and rail movement can alter the pattern quickly, so current race-day evidence should override generic track assumptions."
+    },
+    {
+      "id": "australia",
+      "title": "Australian context",
+      "jurisdiction": "AU",
+      "keywords": ["australia", "australian racing", "randwick", "flemington", "caulfield", "rosehill"],
+      "answer": "Australian racing spans major differences in class, track geometry, climate and market depth. State-based ratings and benchmark grades help, but compare the actual opposition and race shape rather than treating venues or labels as interchangeable."
+    },
+    {
+      "id": "freshness",
+      "title": "Data freshness",
+      "jurisdiction": "ALL",
+      "keywords": ["fresh", "updated", "last sync", "stale", "current data"],
+      "answer": "Prices, scratchings and signals are time-sensitive. BETMAN Pocket must show the race-pack timestamp and should refuse to describe cached data as live when the last successful sync is stale. Refresh before making a race-day decision."
+    },
+    {
+      "id": "responsible",
+      "title": "Decision discipline",
+      "jurisdiction": "ALL",
+      "keywords": ["guarantee", "certainty", "sure thing", "best bet", "bankroll", "stake"],
+      "answer": "No runner or signal is a certainty. Use a defined bankroll, price discipline and stake limits; never chase losses. BETMAN provides evidence and context, while the betting decision and risk remain yours."
+    }
+  ]
+}
