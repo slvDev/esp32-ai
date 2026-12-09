@@ -143,6 +143,8 @@ def main():
     # different tensor set, and the plan below would bind garbage.
     if cfg.arm != "ple":
         raise SystemExit(f"{tag} is arm={cfg.arm}; this exporter writes PLE models")
+    if cfg.attn != "softmax":
+        raise SystemExit(f"{tag} uses attn={cfg.attn}; llm.h runs softmax attention only")
     verify_tokenizer(ck, args.tokenizer, args.allow_unverified_tokenizer)
     model = TinyLM(cfg)
     model.load_state_dict(ck["state"])
