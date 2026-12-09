@@ -289,9 +289,11 @@ static void getEmbed(void *, int token, uint8_t *row) {
 }
 
 // ESP-IDF's SD SPI driver reads about 10% faster than Arduino's SD library. It is mounted
-// the way firmware/benchmarks/sd does, which works on this board: Arduino's SD.begin first
-// (it routes GPIO 35, shared with the screen, to the card; without that the IDF mount hangs),
-// then SD.end and the IDF mount at 20 MHz (above that the driver's high-speed switch fails).
+// the way firmware/benchmarks/sd does, which works on this board: SPI.begin and Arduino's
+// SD.begin first, then SD.end and the IDF mount at 20 MHz (above that the driver's
+// high-speed switch fails). The card shares its bus with the screen, and GPIO 35 is both the
+// card's data out and the screen's data/command line. The IDF mount alone hung at boot;
+// which of the earlier steps it needs has not been isolated.
 // If the IDF mount fails, Arduino's library is mounted again instead.
 static sdmmc_card_t *card;
 static const char *sdDriver = "none";
@@ -432,7 +434,8 @@ static int sample(const float *logits, int n) {
 
 // Compute time by kind, for the stats line: output head, other 4-bit (attention), experts.
 static int64_t headUs, attnUs, expUs;
-static bool vectorOk;                         // moe_s3_selftest passed: use the PIE kernels
+static bool vectorOk = true;                  // use the PIE kernels (debug builds: if they
+                                              // pass moe_s3_selftest)
 static void timedQ4(const uint8_t *w, int rows, int cols, const float *x, float *y) {
   int64_t t0 = esp_timer_get_time();
   if (vectorOk) moe_s3_matvec4(w, rows, cols, x, y);
@@ -519,8 +522,6 @@ void setup() {
   } else {
     modelOk = true;
   }
-  // GPIO 35 is both the card's data out and the screen's data/command line: this routes it
-  // to the SPI bus as an input, as Arduino's SD library did. Without it the mount hangs.
   Serial.println("setup: model mapped");
   sdOk = mountSd();
   Serial.printf("setup: SD %s (%s driver)\n", sdOk ? "mounted" : "not found", sdDriver);
@@ -533,10 +534,14 @@ void setup() {
   st.prefetch = prefetch;
   st.release = release;
   st.prefetch_k = 1;
+#ifdef TINYMOE_SELFTEST
+  // A check on the build, not the chip: the same build always gives the same answer, so this
+  // only runs in the debug environment (pio run -e debug).
   int bad = moe_s3_selftest();
   vectorOk = bad == 0;
   Serial.printf("setup: vector kernels %s\n", vectorOk ? "pass their self-test" : "FAILED their self-test, using plain C");
   if (bad) Serial.printf("setup: %d dot products differ\n", bad);
+#endif
   st.matvec = timedQ4;
   st.matvec3 = timedQ3;                            // one guess a layer: simulated 4.8 s a token, two 5.2
   size_t freePs = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
