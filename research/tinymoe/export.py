@@ -1,8 +1,8 @@
 """Export TinyMoE-100m-2x8 for the ESP32-S3, with its experts on a microSD card.
 
-    python -I research/tinymoe/export.py artifacts/tinymoe
+    python -I research/tinymoe/export.py artifacts/tinymoe [--hf hf_ft]
 
-Reads artifacts/tinymoe/hf/ (config.json, tokenizer.json, model.safetensors from
+Reads artifacts/tinymoe/hf/ (or the folder --hf names, such as finetune.py's hf_ft/) (config.json, tokenizer.json, model.safetensors from
 huggingface.co/FlameF0X/TinyMoE-100m-2x8-retrained) and writes:
 
   core.bin          flashed to the "model" partition and memory-mapped: everything read for
@@ -114,10 +114,10 @@ def tokeniser(tok_json):
     return out, vocab["<s>"], vocab["</s>"]
 
 
-def main(art):
-    model = Model(f"{art}/hf")
+def main(art, hf="hf"):
+    model = Model(f"{art}/{hf}")
     W, L, E = model.W, model.L, model.E
-    tok = Tokenizer.from_file(f"{art}/hf/tokenizer.json")
+    tok = Tokenizer.from_file(f"{art}/{hf}/tokenizer.json")
     tok.no_truncation()
 
     # Which experts to pin: the most used on the first 4,096 tokens of the WikiText slice.
@@ -148,7 +148,7 @@ def main(art):
     off_layers = core.put(b"".join(struct.pack("<7I", *r) for r in layers))
     off_norm = core.put(f32(W["model.norm.weight"]))
     off_head = core.put(mat(W["lm_head.weight"]))
-    tok_blob, bos, eos = tokeniser(f"{art}/hf/tokenizer.json")
+    tok_blob, bos, eos = tokeniser(f"{art}/{hf}/tokenizer.json")
     off_tok = core.put(tok_blob)
     one = len(expert_bytes(W, 0, 0))
     SD_EXPERT_STRIDE = align(one, 4096)          # every expert starts on a 4 KB boundary
@@ -218,4 +218,9 @@ def main(art):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("art")
+    ap.add_argument("--hf", default="hf", help="folder under art with the weights (hf_ft: finetune.py's)")
+    a = ap.parse_args()
+    main(a.art, a.hf)
