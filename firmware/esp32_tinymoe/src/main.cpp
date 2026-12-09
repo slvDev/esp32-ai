@@ -28,6 +28,9 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_random.h"
+#include "esp_vfs_fat.h"
+#include "driver/sdspi_host.h"
+#include "sdmmc_cmd.h"
 #include "moe.h"
 #include "moe_s3.h"
 #include "moe_tok.h"
@@ -285,6 +288,33 @@ static void getEmbed(void *, int token, uint8_t *row) {
   embedUs += esp_timer_get_time() - t0;
 }
 
+// ESP-IDF's SD SPI driver reads about 10% faster than Arduino's SD library. It is mounted
+// the way firmware/benchmarks/sd does, which works on this board: Arduino's SD.begin first
+// (it routes GPIO 35, shared with the screen, to the card; without that the IDF mount hangs),
+// then SD.end and the IDF mount at 20 MHz (above that the driver's high-speed switch fails).
+// If the IDF mount fails, Arduino's library is mounted again instead.
+static sdmmc_card_t *card;
+static const char *sdDriver = "none";
+
+static bool mountSd() {
+  SPI.begin(36, 35, 37, 4);                     // shared with the screen; chip select 4
+  if (!SD.begin(4, SPI, 25000000, "/sd", 5, false)) return false;
+  SD.end();
+  sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+  host.slot = SPI2_HOST;
+  host.max_freq_khz = 20000;
+  sdspi_device_config_t dev = SDSPI_DEVICE_CONFIG_DEFAULT();
+  dev.gpio_cs = GPIO_NUM_4;
+  dev.host_id = SPI2_HOST;
+  esp_vfs_fat_sdmmc_mount_config_t mc;
+  memset(&mc, 0, sizeof mc);
+  mc.max_files = 5;
+  mc.allocation_unit_size = 16 * 1024;
+  if (esp_vfs_fat_sdspi_mount("/sd", &host, &dev, &mc, &card) == ESP_OK) { sdDriver = "ESP-IDF"; return true; }
+  if (SD.begin(4, SPI, 25000000, "/sd", 5, false)) { sdDriver = "Arduino"; return true; }
+  return false;
+}
+
 static bool openSdFiles() {
   waitIdle();
   if (expertFd >= 0) close(expertFd);
@@ -463,10 +493,10 @@ static void generate(const char *prompt) {
   Serial.printf("\n\nSTATS prompt_tokens=%d prompt_s=%.1f new_tokens=%d s_per_token=%.2f "
                 "reader_busy_s_per_token=%.2f compute_waited_s_per_token=%.2f embed_s_per_token=%.3f "
                 "sd_reads_per_token=%.1f guesses_read=%u guesses_used=%u guesses_dropped=%u "
-                "expert_uses=%u pinned=%u pool=%d head_s=%.2f attn_matvec_s=%.2f expert_s=%.2f\n",
+                "expert_uses=%u pinned=%u pool=%d head_s=%.2f attn_matvec_s=%.2f expert_s=%.2f sd=%s vector=%d\n",
                 n, tPrompt / 1e6, made, gen * per, readUs / 1e6 * per, waitUs / 1e6 * per, embedUs / 1e6 * per,
                 sdReads * per, (unsigned)guessReads, (unsigned)guessUsed, (unsigned)guessDropped,
-                (unsigned)uses, (unsigned)pinned, nBufs, headUs / 1e6 * per, attnUs / 1e6 * per, expUs / 1e6 * per);
+                (unsigned)uses, (unsigned)pinned, nBufs, headUs / 1e6 * per, attnUs / 1e6 * per, expUs / 1e6 * per, sdDriver, (int)vectorOk);
   status("%d tokens, %.2f s a token. Tap to run again.", made, gen * per);
 }
 
@@ -492,9 +522,8 @@ void setup() {
   // GPIO 35 is both the card's data out and the screen's data/command line: this routes it
   // to the SPI bus as an input, as Arduino's SD library did. Without it the mount hangs.
   Serial.println("setup: model mapped");
-  SPI.begin(36, 35, 37, 4);                     // shared with the screen; chip select 4
-  sdOk = SD.begin(4, SPI, 25000000, "/sd", 5, false);
-  Serial.printf("setup: SD %s\n", sdOk ? "mounted" : "not found");
+  sdOk = mountSd();
+  Serial.printf("setup: SD %s (%s driver)\n", sdOk ? "mounted" : "not found", sdDriver);
   if (!modelOk) return;
   if (moe_state_init(&st, &model, CTX, ps)) { status("Out of PSRAM"); modelOk = false; return; }
   st.get_expert = getExpert;

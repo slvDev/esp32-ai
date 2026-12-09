@@ -39,11 +39,12 @@
 // plain layout: two codes a byte, even column in the low nibble, stored + 8, then scales.
 //
 // File layout, little endian. Header (offsets from the file's start):
-//    0 "TMOE"  4 version (3)  8 dim  12 layers  16 heads  20 kv heads  24 experts  28 top-k
+//    0 "TMOE"  4 version (4)  8 dim  12 layers  16 heads  20 kv heads  24 experts  28 top-k
 //   32 ffn  36 vocab  40 group (32)  44 rope theta (f32)  48 rms eps (f32)  52 pinned count
 //   56 layer table  60 final norm  64 output head  68 tokeniser  72 its bytes
 //   76 expert bytes  80 SD expert stride  84 SD embedding stride  88 bos  92 eos
-//   96 expert bits (3 or 4)
+//   96 expert bits (3 or 4)  100 skip share (f32): a 2nd expert whose share of the two
+//   experts' weight is below this is left out (0: never)
 //  128 pinned: (layer x experts + expert, offset) pairs of uint32
 // Layer table: per layer, 7 uint32 offsets: attention norm, FFN norm, q, k, v, o (4-bit), router
 // (float [experts x dim]).
@@ -66,7 +67,7 @@
 
 typedef struct {
   int dim, n_layers, n_heads, n_kv, n_experts, top_k, ffn, vocab, group, n_pinned, bos, eos, expert_bits;
-  float theta, eps;
+  float theta, eps, skip_share;
   uint32_t expert_bytes, sd_expert_stride, sd_embed_stride, tok_bytes;
   const uint8_t *base, *tok, *head;
   const float *final_norm;
@@ -82,7 +83,8 @@ typedef void (*MoeMatvec)(const uint8_t *w, int rows, int cols, const float *x, 
 typedef struct {
   int ctx_len;
   float *x, *h, *q, *k, *v, *att, *score, *a, *b, *y, *logits;
-  uint16_t *kcache, *vcache;            // fp16, [layer][pos][kv heads x head dim]
+  int8_t *kcache, *vcache;              // int8, [layer][pos][kv heads x head dim]
+  float *kscale, *vscale;               // one per [layer][pos][kv head]: max |value| / 127
   float rope_cos[64], rope_sin[64];     // this position's, head dim / 2
   void *ctx;
   const uint8_t *(*get_expert)(void *ctx, int layer, int expert);
@@ -203,7 +205,7 @@ static size_t moe_expert_mat_bytes(const MoeModel *m, int rows, int cols) {
 
 // Returns 0, or -1 for a file this runtime does not read.
 static int moe_load(MoeModel *m, const uint8_t *base) {
-  if (memcmp(base, "TMOE", 4) || moe_u32(base + 4) != 3) return -1;
+  if (memcmp(base, "TMOE", 4) || moe_u32(base + 4) != 4) return -1;
   memset(m, 0, sizeof *m);
   m->base = base;
   m->dim = moe_u32(base + 8);        m->n_layers = moe_u32(base + 12);
@@ -237,6 +239,7 @@ static int moe_load(MoeModel *m, const uint8_t *base) {
   m->bos = moe_u32(base + 88);
   m->eos = moe_u32(base + 92);
   m->expert_bits = (int)moe_u32(base + 96);
+  memcpy(&m->skip_share, base + 100, 4);
   if (m->expert_bits != 3 && m->expert_bits != 4) return -1;
   if (m->expert_bytes != 2 * moe_expert_mat_bytes(m, m->ffn, m->dim) + moe_expert_mat_bytes(m, m->dim, m->ffn)) return -1;
   for (int i = 0; i < m->n_pinned; i++) {
@@ -249,8 +252,10 @@ static int moe_load(MoeModel *m, const uint8_t *base) {
 
 static size_t moe_embed_row_bytes(const MoeModel *m) { return moe_q4_bytes(1, m->dim); }
 
+// The attention cache: int8 keys and values, and a float scale per position and kv head.
 static size_t moe_kv_bytes(const MoeModel *m, int ctx_len) {
-  return (size_t)m->n_layers * ctx_len * (m->n_kv * (m->dim / m->n_heads)) * 2 * 2;
+  size_t slots = (size_t)m->n_layers * ctx_len;
+  return 2 * slots * (m->n_kv * (m->dim / m->n_heads)) + 2 * slots * m->n_kv * sizeof(float);
 }
 
 // alloc: for the KV cache and buffers (PSRAM on the board). Returns 0 or -1.
@@ -261,14 +266,17 @@ static int moe_state_init(MoeState *s, const MoeModel *m, int ctx_len, void *(*a
   s->ctx_len = ctx_len;
   size_t floats = 4 * (size_t)D + 2 * (size_t)KVD + D + ctx_len + 2 * (size_t)m->ffn + D + m->vocab;
   float *f = (float *)alloc(floats * sizeof(float));
-  uint16_t *kv = (uint16_t *)alloc(moe_kv_bytes(m, ctx_len));
+  uint8_t *kv = (uint8_t *)alloc(moe_kv_bytes(m, ctx_len));
   if (!f || !kv) return -1;
   s->x = f; f += D;  s->h = f; f += D;  s->q = f; f += D;  s->att = f; f += D;
   s->k = f; f += KVD;  s->v = f; f += KVD;  s->y = f; f += D;
   s->score = f; f += ctx_len;  s->a = f; f += m->ffn;  s->b = f; f += m->ffn;
   s->logits = f;
-  s->kcache = kv;
-  s->vcache = kv + (size_t)m->n_layers * ctx_len * KVD;
+  size_t slots = (size_t)m->n_layers * ctx_len;
+  s->kscale = (float *)kv;                  // the floats first, so they stay aligned
+  s->vscale = s->kscale + slots * m->n_kv;
+  s->kcache = (int8_t *)(s->vscale + slots * m->n_kv);
+  s->vcache = s->kcache + slots * KVD;
   s->matvec = moe_matvec_q4;
   s->matvec3 = moe_matvec_q3;
   return 0;
@@ -328,20 +336,27 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
     s->matvec(m->wv[l], KVD, D, s->h, s->v);
     moe_rope(s->q, H, Dh, s->rope_cos, s->rope_sin);
     moe_rope(s->k, KV, Dh, s->rope_cos, s->rope_sin);
-    uint16_t *kc = s->kcache + (size_t)l * s->ctx_len * KVD, *vc = s->vcache + (size_t)l * s->ctx_len * KVD;
-    for (int i = 0; i < KVD; i++) {
-      kc[(size_t)pos * KVD + i] = moe_to_f16(s->k[i]);
-      vc[(size_t)pos * KVD + i] = moe_to_f16(s->v[i]);
-    }
+    int8_t *kc = s->kcache + (size_t)l * s->ctx_len * KVD, *vc = s->vcache + (size_t)l * s->ctx_len * KVD;
+    float *ks = s->kscale + (size_t)l * s->ctx_len * KV, *vs = s->vscale + (size_t)l * s->ctx_len * KV;
+    for (int j = 0; j < KV; j++)              // int8 per head vector, as PyTorch's kv8
+      for (int which = 0; which < 2; which++) {
+        const float *src = (which ? s->v : s->k) + j * Dh;
+        int8_t *dst = (which ? vc : kc) + (size_t)pos * KVD + j * Dh;
+        float mx = 0;
+        for (int i = 0; i < Dh; i++) if (fabsf(src[i]) > mx) mx = fabsf(src[i]);
+        float sc = (mx == 0 ? 1.0f : mx) / 127.0f;
+        for (int i = 0; i < Dh; i++) dst[i] = (int8_t)lrintf(src[i] / sc);
+        (which ? vs : ks)[(size_t)pos * KV + j] = sc;
+      }
     for (int h = 0; h < H; h++) {
       const float *q = s->q + h * Dh;
       int kvh = h / rep;
       float mx = -1e30f;
       for (int t = 0; t <= pos; t++) {
-        const uint16_t *kt = kc + (size_t)t * KVD + kvh * Dh;
+        const int8_t *kt = kc + (size_t)t * KVD + kvh * Dh;
         float d = 0;
-        for (int i = 0; i < Dh; i++) d += q[i] * moe_f16(kt[i]);
-        d *= scale;
+        for (int i = 0; i < Dh; i++) d += q[i] * (float)kt[i];
+        d *= scale * ks[(size_t)t * KV + kvh];
         s->score[t] = d;
         if (d > mx) mx = d;
       }
@@ -350,9 +365,9 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
       float *o = s->att + h * Dh;
       for (int i = 0; i < Dh; i++) o[i] = 0;
       for (int t = 0; t <= pos; t++) {
-        const uint16_t *vt = vc + (size_t)t * KVD + kvh * Dh;
-        float w = s->score[t] / sum;
-        for (int i = 0; i < Dh; i++) o[i] += w * moe_f16(vt[i]);
+        const int8_t *vt = vc + (size_t)t * KVD + kvh * Dh;
+        float w = s->score[t] / sum * vs[(size_t)t * KV + kvh];
+        for (int i = 0; i < Dh; i++) o[i] += w * (float)vt[i];
       }
     }
     s->matvec(m->wo[l], D, D, s->att, s->y);
@@ -383,11 +398,14 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
       wsum += wsel[k];
       s->chosen[l][k] = best;
     }
+    // A weak 2nd expert (its share of the two below the model's skip share) is left out.
+    int use_k = m->top_k;
+    if (m->top_k == 2 && m->skip_share > 0 && wsel[1] / wsum < m->skip_share) { use_k = 1; wsum = wsel[0]; }
     // Tell the app which experts this layer uses, then guess the next layer's, so both can be
     // read while this layer computes.
     if (s->need) {
       int list[MOE_MAX_TOPK], nl = 0;
-      for (int k = 0; k < m->top_k; k++) if (!m->pinned[l * E + sel[k]]) list[nl++] = sel[k];
+      for (int k = 0; k < use_k; k++) if (!m->pinned[l * E + sel[k]]) list[nl++] = sel[k];
       if (nl) s->need(s->ctx, l, list, nl);
     }
     if (s->prefetch && l + 1 < m->n_layers) {
@@ -414,14 +432,14 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
     // Cached or pinned experts first, so fetching one never evicts the other.
     int order[MOE_MAX_TOPK], n = 0;
     for (int pass = 0; pass < 2; pass++)
-      for (int k = 0; k < m->top_k; k++) {
+      for (int k = 0; k < use_k; k++) {
         int e = sel[k];
         int ready = m->pinned[l * E + e] || (s->cached && s->cached(s->ctx, l, e));
         if (ready == !pass) order[n++] = k;
       }
     for (int i = 0; i < D; i++) s->y[i] = 0;
     float *acc = s->att;                    // free again: the expert's output before weighting
-    for (int j = 0; j < m->top_k; j++) {
+    for (int j = 0; j < use_k; j++) {
       int k = order[j];
       const uint8_t *w1 = moe_expert(m, s, l, sel[k]);
       const uint8_t *w3 = w1 + moe_expert_mat_bytes(m, F, D), *w2 = w3 + moe_expert_mat_bytes(m, F, D);

@@ -32,7 +32,8 @@ import torch
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mixtral import Model, quant, quant3, pack, pack3, pack_embed, clean_wikitext, GROUP, EXPERT_BITS  # noqa: E402
+from mixtral import (Model, quant, quant3, pack, pack3, pack_embed, clean_wikitext, GROUP,  # noqa: E402
+                     EXPERT_BITS, SKIP_SHARE)
 
 PARTITION = 0xE60000           # the "model" partition in firmware/esp32_tinymoe/partitions.csv
 SD_EMBED_STRIDE = 256
@@ -156,9 +157,10 @@ def main(art):
         if len(pinned) == MAX_PINNED or align(len(core.b), 4096) + one > PARTITION:
             break
         pinned.append((l * E + e, core.put(expert_bytes(W, l, e), 4096), count))
-    hdr = struct.pack("<4s10I2f12I",b"TMOE", 3, model.D, L, model.H, model.KV, E, model.TOPK, model.F,
+    hdr = struct.pack("<4s10I2f12I",b"TMOE", 4, model.D, L, model.H, model.KV, E, model.TOPK, model.F,
                       model.V, GROUP, model.THETA, model.EPS, len(pinned), off_layers, off_norm, off_head,
                       off_tok, len(tok_blob), one, SD_EXPERT_STRIDE, SD_EMBED_STRIDE, bos, eos, EXPERT_BITS)
+    hdr += struct.pack("<f", SKIP_SHARE)
     hdr += bytes(128 - len(hdr))
     hdr += b"".join(struct.pack("<II", i, o) for i, o, _ in pinned)
     assert len(hdr) <= HEADER

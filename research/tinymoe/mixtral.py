@@ -15,6 +15,15 @@ import torch
 torch.set_grad_enabled(False)
 GROUP = 32                     # weights per scale
 EXPERT_BITS = 3                # the experts' width; everything else is 4-bit
+SKIP_SHARE = 0.2               # below this share of the routing weight, a 2nd expert is
+                               # skipped: on WikiText +0.014 loss, 38% of 2nd experts unread
+
+
+def kv8(t):
+    """The board's int8 attention cache: per position and head, one float scale (max / 127)."""
+    s = t.abs().amax(-1, keepdim=True)
+    s = torch.where(s == 0, torch.ones_like(s), s) / 127
+    return torch.round(t / s) * s
 
 
 class Model:
@@ -29,6 +38,8 @@ class Model:
         self.Dh = self.D // self.H
         self.W = load_safetensors(f"{hf_dir}/model.safetensors")
         self.act8 = False      # round matvec inputs to int8 as the board's vector path does
+        self.skip = SKIP_SHARE  # skip the 2nd expert when its share of the weight is below this
+        self.kv8 = True        # the attention cache as the board keeps it: int8 per head vector
 
     def mv(self, a, w):
         """a @ w.T, with a first rounded to int8 in groups of 32 when act8 (runtime/moe_s3.h)."""
@@ -62,6 +73,8 @@ class Model:
             k = self.mv(h, W[p + "self_attn.k_proj.weight"]).view(T, KV, Dh)
             v = self.mv(h, W[p + "self_attn.v_proj.weight"]).view(T, KV, Dh)
             q, k = self.rope(q, pos), self.rope(k, pos)
+            if self.kv8:
+                k, v = kv8(k), kv8(v)
             k, v = k.repeat_interleave(H // KV, 1), v.repeat_interleave(H // KV, 1)
             a = torch.einsum("thd,shd->hts", q, k) / math.sqrt(Dh) + mask
             o = torch.einsum("hts,shd->thd", a.softmax(-1), v).reshape(T, self.D)
@@ -69,11 +82,14 @@ class Model:
             h = self.rms(x, W[p + "post_attention_layernorm.weight"])
             wts, sel = (h @ W[p + "block_sparse_moe.gate.weight"].T).softmax(-1).topk(self.TOPK, -1)
             wts = wts / wts.sum(-1, keepdim=True)
+            if self.skip and self.TOPK == 2:        # a weak 2nd expert: leave it out
+                weak = wts[:, 1] < self.skip
+                wts = torch.where(weak[:, None], torch.tensor([1.0, 0.0]), wts)
             if trace is not None:
                 trace.append(sel.clone())
             y = torch.zeros_like(h)
             for e in range(self.E):
-                rows, slot = (sel == e).nonzero(as_tuple=True)
+                rows, slot = ((sel == e) & (wts > 0)).nonzero(as_tuple=True)
                 if len(rows) == 0:
                     continue
                 pe = p + f"block_sparse_moe.experts.{e}."
