@@ -5,10 +5,10 @@
 //
 // Where everything is:
 //   flash  (core.bin, memory-mapped)  attention, routers, norms, output head, tokeniser,
-//                                     and the 9 most used experts ("pinned")
-//   SD     /tinymoe/experts.bin       all 80 experts, 4-bit, about 0.5 MB each
+//                                     and the 12 most used experts ("pinned")
+//   SD     /tinymoe/experts.bin       all 80 experts, 3-bit, about 0.4 MB each
 //          /tinymoe/embed.bin         the input embedding, one row read per token
-//   PSRAM                             a pool of cached experts (as many as fit, about 13),
+//   PSRAM                             a pool of cached experts (as many as fit, about 18),
 //                                     shared by all layers; the attention cache
 //
 // A reader task on the other core fills the pool while this one computes: first the experts

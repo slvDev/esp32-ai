@@ -47,6 +47,17 @@
 > [esp32-diffusion](https://github.com/justinmclean/esp32-diffusion)), and `export_espdl`,
 > which writes the `.espdl` file through ESP-PPQ (`uv sync --extra espdl`).
 >
+> **TinyMoE: a 100M-parameter model off the SD card.**
+> [`firmware/esp32_tinymoe`](firmware/esp32_tinymoe) runs
+> [TinyMoE-100m-2x8-retrained](https://huggingface.co/FlameF0X/TinyMoE-100m-2x8-retrained),
+> a mixture-of-experts model with about 100M parameters, of which about 34M are used per
+> token, on the CoreS3 at about 2 seconds a token. Its 80 experts live on the microSD card,
+> and a reader on the second core fetches the ones each token needs. The runtime is
+> [`runtime/moe.h`](runtime/moe.h), with ESP32-S3 vector kernels in `runtime/moe_s3.h`; the
+> export and a fine-tune that recovers half the quality lost to rounding are in
+> [`research/tinymoe`](research/tinymoe). The write-up:
+> [Running a 100M-parameter model on a $50 microcontroller, off its SD card](https://dev.to/justinmclean/running-a-100m-parameter-model-on-a-50-microcontroller-off-its-sd-card-4pgh).
+>
 > The apps: [Recipe Maker](https://github.com/justinmclean/esp32-recipe-maker),
 > [Sprite Maker](https://github.com/justinmclean/esp32-sprite-maker),
 > [Card Maker](https://github.com/justinmclean/esp32-card-maker),
