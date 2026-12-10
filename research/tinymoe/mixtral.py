@@ -52,12 +52,20 @@ class Model:
 
     def quantised(self):
         """A copy whose every matrix (the embedding included) is rounded as the board has it."""
-        m = Model.__new__(Model)
+        m = type(self).__new__(type(self))
         m.__dict__.update(self.__dict__)
         m.W = {k: (v if v.dim() != 2 or k.endswith("gate.weight") else
                    dequant3(*quant3(v)) if ".experts." in k and EXPERT_BITS == 3 else dequant(*quant(v)))
                for k, v in self.W.items()}
         return m
+
+    def routing(self, l, h, ids):
+        """Layer l's score for each expert, before the softmax."""
+        return h @ self.W[f"model.layers.{l}.block_sparse_moe.gate.weight"].T
+
+    def always(self, l, h):
+        """What layer l adds whichever experts are chosen: nothing, unless a subclass has some."""
+        return torch.zeros_like(h)
 
     def forward(self, ids, trace=None):
         """Every position of a sequence at once, causal; returns [T, V] logits.
@@ -80,14 +88,14 @@ class Model:
             o = torch.einsum("hts,shd->thd", a.softmax(-1), v).reshape(T, self.D)
             x = x + self.mv(o, W[p + "self_attn.o_proj.weight"])
             h = self.rms(x, W[p + "post_attention_layernorm.weight"])
-            wts, sel = (h @ W[p + "block_sparse_moe.gate.weight"].T).softmax(-1).topk(self.TOPK, -1)
+            wts, sel = self.routing(l, h, ids).softmax(-1).topk(self.TOPK, -1)
             wts = wts / wts.sum(-1, keepdim=True)
             if self.skip and self.TOPK == 2:        # a weak 2nd expert: leave it out
                 weak = wts[:, 1] < self.skip
                 wts = torch.where(weak[:, None], torch.tensor([1.0, 0.0]), wts)
             if trace is not None:
                 trace.append(sel.clone())
-            y = torch.zeros_like(h)
+            y = self.always(l, h)
             for e in range(self.E):
                 rows, slot = ((sel == e) & (wts > 0)).nonzero(as_tuple=True)
                 if len(rows) == 0:

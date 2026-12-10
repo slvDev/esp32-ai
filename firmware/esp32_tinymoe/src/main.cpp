@@ -29,6 +29,9 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_random.h"
+#define MOE_PROFILE                           // moe.h times attention and the head's selection
+int64_t moe_now(void) { return esp_timer_get_time(); }
+int64_t moe_attn_core_us, moe_head_extra_us;
 #include "moe.h"
 #include "moe_s3.h"
 #include "moe_tok.h"
@@ -111,13 +114,14 @@ static void textAdd(const char *s, int n) {
 // soon as a needed expert is waiting, so a wrong guess costs at most one 64 KB chunk.
 enum : uint8_t { EMPTY, QUEUED, LOADING, READY };
 struct Buf { int key; uint8_t state, urgent, busy, guessed; uint32_t age; uint8_t *p; };
-enum { MAX_BUFS = 24, CHUNK = 65536 };
+enum { MAX_BUFS = 28, CHUNK = 65536 };
 static Buf bufs[MAX_BUFS];
 static int nBufs;
 static uint32_t ageClock;
 static portMUX_TYPE poolLock = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t readDone;           // given after every read, finished or dropped
 static TaskHandle_t reader;
+static SemaphoreHandle_t cardBus;            // held for each read: the screen shares the bus
 static int urgentWaiting;                    // needed reads queued or loading (under poolLock)
 static bool dropGuesses, readFailed;         // under poolLock
 // For the stats line: reads finished, guesses read / then needed / dropped, time.
@@ -154,14 +158,16 @@ static void readerTask(void *) {
     Buf &b = bufs[pick];
     int64_t t0 = esp_timer_get_time();
     size_t off = (size_t)b.key * model.sd_expert_stride, done = 0;
-    bool ok = lseek(expertFd, off, SEEK_SET) == (off_t)off, dropped = false;
+    bool ok = true, dropped = false;
     while (ok && done < model.expert_bytes) {
       portENTER_CRITICAL(&poolLock);
       dropped = !b.urgent && (urgentWaiting || dropGuesses);
       portEXIT_CRITICAL(&poolLock);
       if (dropped) break;
       size_t n = min((size_t)CHUNK, (size_t)model.expert_bytes - done);
-      ssize_t r = read(expertFd, b.p + done, n);
+      xSemaphoreTake(cardBus, portMAX_DELAY);
+      ssize_t r = done || lseek(expertFd, off, SEEK_SET) == (off_t)off ? read(expertFd, b.p + done, n) : -1;
+      xSemaphoreGive(cardBus);
       if (r <= 0) ok = false;
       else done += r;
       vTaskDelay(1);   // the SD driver busy-waits: let core 0's idle task run, or its watchdog fires
@@ -197,6 +203,14 @@ static void waitIdle() {
     xSemaphoreTake(readDone, pdMS_TO_TICKS(50));
   }
 }
+
+// Between tokens, before the screen uses the bus. A model whose next token's experts are
+// already known keeps reading them: the reader only pauses, between chunks.
+static void pauseReads() {
+  if (!model.route_shift) waitIdle();
+  xSemaphoreTake(cardBus, portMAX_DELAY);
+}
+static void resumeReads() { xSemaphoreGive(cardBus); }
 
 static void need(void *, int l, const int *experts, int n) {
   for (int j = 0; j < n; j++) {
@@ -289,7 +303,10 @@ static bool readAt(int fd, size_t off, uint8_t *dst, size_t n) {
 
 static void getEmbed(void *, int token, uint8_t *row) {
   int64_t t0 = esp_timer_get_time();
-  if (!readAt(embedFd, (size_t)token * model.sd_embed_stride, row, moe_embed_row_bytes(&model))) {
+  xSemaphoreTake(cardBus, portMAX_DELAY);
+  bool ok = readAt(embedFd, (size_t)token * model.sd_embed_stride, row, moe_embed_row_bytes(&model));
+  xSemaphoreGive(cardBus);
+  if (!ok) {
     status("SD read failed: embedding row %d, fd %d, %s", token, embedFd, readErr);
     while (1) delay(1000);
   }
@@ -430,7 +447,7 @@ static int sample(const float *logits, const int *ids, int n) {
 }
 
 // Compute time by kind, for the stats line: output head, other 4-bit (attention), experts.
-static int64_t headUs, attnUs, expUs;
+static int64_t headUs, attnUs, expUs, fwdUs, sampleUs, showUs;
 static bool vectorOk = true;                  // use the PIE kernels (debug builds: if they
                                               // pass moe_s3_selftest)
 static void timedQ4(const uint8_t *w, int rows, int cols, const float *x, float *y) {
@@ -448,7 +465,8 @@ static void timedQ3(const uint8_t *w, int rows, int cols, const float *x, float 
 }
 
 static void resetStats() {
-  headUs = attnUs = expUs = 0;
+  headUs = attnUs = expUs = fwdUs = sampleUs = showUs = 0;
+  moe_attn_core_us = moe_head_extra_us = 0;
   portENTER_CRITICAL(&poolLock);
   sdReads = guessReads = guessUsed = guessDropped = 0;
   readUs = 0;
@@ -473,10 +491,15 @@ static void generate(const char *prompt) {
   int64_t t1 = esp_timer_get_time();
   int made = 0;
   while (made < MAX_NEW && pos < CTX) {
+    int64_t tf = esp_timer_get_time();
     moe_forward(&model, &st, cur, pos++);
+    int64_t ts = esp_timer_get_time();
     cur = model.rank ? sample(st.exact, st.cand, model.keep) : sample(st.logits, NULL, model.vocab);
-    waitIdle();                               // before the screen uses the bus
+    int64_t tw = esp_timer_get_time();
+    fwdUs += ts - tf;
+    sampleUs += tw - ts;
     if (cur == model.eos) break;
+    pauseReads();
     char piece[80];
     int len = moe_tok_piece(&tok, cur, piece);
     Serial.write((const uint8_t *)piece, len);
@@ -485,9 +508,12 @@ static void generate(const char *prompt) {
     double secs = (esp_timer_get_time() - t1) / 1e6;
     screenStatus("%d tokens, %.2f s a token, %.1f SD reads a token", made, secs / made, (double)sdReads / made);
     M5.update();
+    resumeReads();
+    showUs += esp_timer_get_time() - tw;
     if (Serial.available() || M5.Touch.getDetail().wasPressed()) break;   // stop early
   }
   double gen = (esp_timer_get_time() - t1) / 1e6;
+  waitIdle();
   uint32_t uses = st.expert_uses, pinned = st.pinned_uses;
   double per = made ? 1.0 / made : 0;
   Serial.printf("\n\nSTATS prompt_tokens=%d prompt_s=%.1f new_tokens=%d s_per_token=%.2f "
@@ -497,6 +523,10 @@ static void generate(const char *prompt) {
                 n, tPrompt / 1e6, made, gen * per, readUs / 1e6 * per, waitUs / 1e6 * per, embedUs / 1e6 * per,
                 sdReads * per, (unsigned)guessReads, (unsigned)guessUsed, (unsigned)guessDropped,
                 (unsigned)uses, (unsigned)pinned, nBufs, headUs / 1e6 * per, attnUs / 1e6 * per, expUs / 1e6 * per, sdDriver, (int)vectorOk);
+  Serial.flush();
+  Serial.printf("TIMES forward_s=%.3f attn_core_s=%.3f head_extra_s=%.3f sample_s=%.3f screen_s=%.3f\n",
+                fwdUs / 1e6 * per, moe_attn_core_us / 1e6 * per, moe_head_extra_us / 1e6 * per,
+                sampleUs / 1e6 * per, showUs / 1e6 * per);
   status("%d tokens, %.2f s a token. Tap to run again.", made, gen * per);
 }
 
@@ -530,7 +560,7 @@ void setup() {
   sdOk = mountSd();
   Serial.printf("setup: SD %s (%s driver)\n", sdOk ? "mounted" : "not found", sdDriver);
   if (!modelOk) return;
-  if (model.dim > MOE_S3_MAX_COLS || model.ffn > MOE_S3_MAX_COLS) {
+  if (model.dim > MOE_S3_MAX_COLS || model.ffn > MOE_S3_MAX_COLS || model.shared_ffn > MOE_S3_MAX_COLS) {
     status("Model too wide for this build: pio run -e wide");
     modelOk = false;
     return;
@@ -565,6 +595,7 @@ void setup() {
   if (nBufs < 4) { status("Not enough PSRAM for the expert cache"); modelOk = false; return; }
   Serial.printf("setup: %d expert buffers\n", nBufs);
   readDone = xSemaphoreCreateBinary();
+  cardBus = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(readerTask, "sdread", 6144, nullptr, 5, &reader, 0);
   Serial.printf("model: %d layers, %d experts (top %d), %d pinned; %d experts cached in PSRAM; PSRAM free %u KB\n",
                 model.n_layers, model.n_experts, model.top_k, model.n_pinned, nBufs,
