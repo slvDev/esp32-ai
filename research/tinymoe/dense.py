@@ -15,6 +15,9 @@ teacher write (artifacts/tinymoe/ft_texts_4096x256.npy; made here if missing). A
 norms, embedding and head start from hf_ft, the board-tuned TinyMoE, and train at a tenth
 of the feed-forward's learning rate.
 
+--width 1 keeps only each layer's most used expert, a block 768 wide: half the
+feed-forward work, for less quality.
+
 Held-out WikiText loss is printed for information only and never chooses the weights.
 Writes artifacts/tinymoe/hf_dense/ in TinyMoE's format with one expert a layer, chosen
 always, which export.py and the board read unchanged:
@@ -77,21 +80,21 @@ def expert_stats(W, cfg, data, n=256):
     return count, wsum / count.clamp(min=1)
 
 
-def convert(W, cfg, count, mean_w):
-    """The dense model's weights: each layer's two most used experts side by side."""
+def convert(W, cfg, count, mean_w, width=2):
+    """The dense model's weights: each layer's `width` most used experts side by side."""
     D, L, F_ = cfg["hidden_size"], cfg["num_hidden_layers"], cfg["intermediate_size"]
     out = {k: v for k, v in W.items() if ".block_sparse_moe." not in k}
     picks = []
     for l in range(L):
-        a, b = count[l].topk(2).indices.tolist()
-        picks.append((a, b))
+        keep = count[l].topk(width).indices.tolist()
+        picks.append(tuple(keep))
         p = f"model.layers.{l}.block_sparse_moe."
         e = lambda i, w: W[p + f"experts.{i}.{w}.weight"]  # noqa: E731
         out[p + "gate.weight"] = torch.zeros(1, D, device=DEV)
-        out[p + "experts.0.w1.weight"] = torch.cat([e(a, "w1"), e(b, "w1")], 0)
-        out[p + "experts.0.w3.weight"] = torch.cat([e(a, "w3"), e(b, "w3")], 0)
-        out[p + "experts.0.w2.weight"] = torch.cat([e(a, "w2") * mean_w[l, a], e(b, "w2") * mean_w[l, b]], 1)
-    dcfg = dict(cfg, num_local_experts=1, num_experts_per_tok=1, intermediate_size=2 * F_)
+        out[p + "experts.0.w1.weight"] = torch.cat([e(a, "w1") for a in keep], 0)
+        out[p + "experts.0.w3.weight"] = torch.cat([e(a, "w3") for a in keep], 0)
+        out[p + "experts.0.w2.weight"] = torch.cat([e(a, "w2") * mean_w[l, a] for a in keep], 1)
+    dcfg = dict(cfg, num_local_experts=1, num_experts_per_tok=1, intermediate_size=width * F_)
     return out, dcfg, picks
 
 
@@ -105,6 +108,8 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-4, help="feed-forward; the rest gets a tenth")
     ap.add_argument("--eval-every", type=int, default=250)
     ap.add_argument("--convert-only", action="store_true", help="write the converted model untrained")
+    ap.add_argument("--width", type=int, default=2, help="experts kept a layer, side by side")
+    ap.add_argument("--out", default="hf_dense", help="folder under art for the weights")
     args = ap.parse_args()
     torch.manual_seed(0)
     cfg = json.load(open(f"{args.art}/hf/config.json"))
@@ -138,9 +143,9 @@ def main():
         np.save(data_path, data.cpu().numpy())
 
     count, mean_w = expert_stats(W0, cfg, data)
-    Wd, dcfg, picks = convert(Wft, cfg, count, mean_w)
+    Wd, dcfg, picks = convert(Wft, cfg, count, mean_w, args.width)
     share = sum(count[l, list(p)].sum().item() for l, p in enumerate(picks)) / count.sum().item()
-    print("kept experts:", " ".join(f"L{l}:{a},{b}" for l, (a, b) in enumerate(picks)),
+    print("kept experts:", " ".join(f"L{l}:" + ",".join(map(str, p)) for l, p in enumerate(picks)),
           f"({share:.0%} of the teacher's choices)", flush=True)
 
     student_W = {k: v.clone().requires_grad_(True) for k, v in Wd.items()}
@@ -175,7 +180,7 @@ def main():
                 print(f"step {step}: held-out WikiText loss on the board's rounding {wiki_loss(student):.4f}",
                       flush=True)
 
-    out = f"{args.art}/hf_dense"
+    out = f"{args.art}/{args.out}"
     os.makedirs(out, exist_ok=True)
     json.dump(dcfg, open(f"{out}/config.json", "w"), indent=1)
     shutil.copy(f"{args.art}/hf/tokenizer.json", out)
