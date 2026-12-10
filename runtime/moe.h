@@ -93,6 +93,7 @@ typedef struct {
   float *z, *exact;                     // the low-rank head's: B h, and the kept tokens' scores
   int *cand;                            // the kept tokens
   uint8_t *rows;                        // their full-head rows, gathered
+  int kept_only;                        // low-rank head: leave logits unset, use cand and exact
   float rope_cos[64], rope_sin[64];     // this position's, head dim / 2
   void *ctx;
   const uint8_t *(*get_expert)(void *ctx, int layer, int expert);
@@ -366,6 +367,7 @@ static void moe_head(const MoeModel *m, MoeState *s) {
     memcpy(s->rows + K * rb + i * sb, scales + (size_t)hp[i] * sb, sb);
   }
   s->matvec(s->rows, K, D, s->h, s->exact);
+  if (s->kept_only) return;
   for (int v = 0; v < V; v++) lg[v] = -INFINITY;
   for (int i = 0; i < K; i++) lg[hp[i]] = s->exact[i];
 }

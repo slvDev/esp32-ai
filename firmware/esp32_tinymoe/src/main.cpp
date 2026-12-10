@@ -410,7 +410,9 @@ static void statFiles() {
 }
 
 // ---- generating --------------------------------------------------------------------------
-static int sample(const float *logits, int n) {
+// Draws from the TOP_K highest of n scores. ids, if given, are the tokens the scores belong
+// to (the low-rank head's kept tokens); otherwise score v is token v.
+static int sample(const float *logits, const int *ids, int n) {
   static int top[TOP_K];
   int k = 0;
   for (int v = 0; v < n; v++) {                 // the TOP_K highest, kept sorted
@@ -422,8 +424,9 @@ static int sample(const float *logits, int n) {
   float p[TOP_K], sum = 0;
   for (int i = 0; i < k; i++) sum += p[i] = expf((logits[top[i]] - logits[top[0]]) / TEMPERATURE);
   float r = (esp_random() / 4294967296.0f) * sum;
-  for (int i = 0; i < k; i++) if ((r -= p[i]) <= 0) return top[i];
-  return top[k - 1];
+  int pick = top[k - 1];
+  for (int i = 0; i < k; i++) if ((r -= p[i]) <= 0) { pick = top[i]; break; }
+  return ids ? ids[pick] : pick;
 }
 
 // Compute time by kind, for the stats line: output head, other 4-bit (attention), experts.
@@ -471,7 +474,7 @@ static void generate(const char *prompt) {
   int made = 0;
   while (made < MAX_NEW && pos < CTX) {
     moe_forward(&model, &st, cur, pos++);
-    cur = sample(st.logits, model.vocab);
+    cur = model.rank ? sample(st.exact, st.cand, model.keep) : sample(st.logits, NULL, model.vocab);
     waitIdle();                               // before the screen uses the bus
     if (cur == model.eos) break;
     char piece[80];
@@ -540,6 +543,7 @@ void setup() {
   st.prefetch = prefetch;
   st.release = release;
   st.prefetch_k = 1;
+  st.kept_only = 1;
 #ifdef TINYMOE_SELFTEST
   // A check on the build, not the chip: the same build always gives the same answer, so this
   // only runs in the debug environment (pio run -e debug).
