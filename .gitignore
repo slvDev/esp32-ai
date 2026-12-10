@@ -27,3 +27,6 @@ videos/
 
 # PlatformIO build output
 .pio/
+
+# Unpublished blog drafts
+/drafts/
