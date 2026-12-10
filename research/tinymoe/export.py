@@ -11,6 +11,9 @@ huggingface.co/FlameF0X/TinyMoE-100m-2x8-retrained) and writes:
   sd/experts.bin    all 80 experts, one every SD_EXPERT_STRIDE bytes, layer by layer
   sd/embed.bin      the input embedding, one row every SD_EMBED_STRIDE bytes (a row never
                     crosses a 512-byte sector, so it costs one read)
+  With --lowrank R, core.bin also holds a rank-R copy of the output head (A [vocab x R],
+  4-bit, and B [R x dim], float, with A B close to the head): the board scores every token
+  with it, then only the --keep best with the full head.
   golden.bin        token ids, every position's logits and the chosen experts, from the
                     PyTorch model with exactly these rounded weights, for runtime/host_verify
   golden_s3.bin     the same with the board's int8 activation rounding (runtime/moe_s3.h)
@@ -32,7 +35,7 @@ import torch
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mixtral import (Model, quant, quant3, pack, pack3, pack_embed, clean_wikitext, GROUP,  # noqa: E402
+from mixtral import (Model, quant, dequant, quant3, pack, pack3, pack_embed, clean_wikitext, GROUP,  # noqa: E402
                      EXPERT_BITS, SKIP_SHARE)
 
 PARTITION = 0xE60000           # the "model" partition in firmware/esp32_tinymoe/partitions.csv
@@ -114,7 +117,7 @@ def tokeniser(tok_json):
     return out, vocab["<s>"], vocab["</s>"]
 
 
-def main(art, hf="hf", out=None, sd_dir=None):
+def main(art, hf="hf", out=None, sd_dir=None, lowrank=0, keep=512):
     dst = f"{art}/{out}" if out else art      # where core.bin, sd/ and the goldens go
     os.makedirs(dst, exist_ok=True)
     model = Model(f"{art}/{hf}")
@@ -150,6 +153,11 @@ def main(art, hf="hf", out=None, sd_dir=None):
     off_layers = core.put(b"".join(struct.pack("<7I", *r) for r in layers))
     off_norm = core.put(f32(W["model.norm.weight"]))
     off_head = core.put(mat(W["lm_head.weight"]))
+    off_a = off_b = 0
+    if lowrank:                                 # from the head the board reads, rounded
+        U, S, Vt = torch.linalg.svd(dequant(*quant(W["lm_head.weight"])), full_matrices=False)
+        off_a = core.put(mat(U[:, :lowrank] * S[:lowrank]))
+        off_b = core.put(f32(Vt[:lowrank].contiguous()))
     tok_blob, bos, eos = tokeniser(f"{art}/{hf}/tokenizer.json")
     off_tok = core.put(tok_blob)
     one = len(expert_bytes(W, 0, 0))
@@ -162,7 +170,7 @@ def main(art, hf="hf", out=None, sd_dir=None):
     hdr = struct.pack("<4s10I2f12I",b"TMOE", 4, model.D, L, model.H, model.KV, E, model.TOPK, model.F,
                       model.V, GROUP, model.THETA, model.EPS, len(pinned), off_layers, off_norm, off_head,
                       off_tok, len(tok_blob), one, SD_EXPERT_STRIDE, SD_EMBED_STRIDE, bos, eos, EXPERT_BITS)
-    hdr += struct.pack("<f", SKIP_SHARE)
+    hdr += struct.pack("<f4I", SKIP_SHARE, lowrank, keep if lowrank else 0, off_a, off_b)
     hdr += bytes(128 - len(hdr))
     hdr += b"".join(struct.pack("<II", i, o) for i, o, _ in pinned)
     assert len(hdr) <= HEADER
@@ -228,5 +236,8 @@ if __name__ == "__main__":
     ap.add_argument("--hf", default="hf", help="folder under art with the weights (hf_ft: finetune.py's)")
     ap.add_argument("--out", help="folder under art to write to (default: art itself)")
     ap.add_argument("--sd-dir", help="card folder the board reads (default /tinymoe)")
+    ap.add_argument("--lowrank", type=int, default=0, help="rank of the output head's prefilter (0: none)")
+    ap.add_argument("--keep", type=int, default=512, help="tokens the prefilter passes to the full head")
     a = ap.parse_args()
-    main(a.art, a.hf, a.out, a.sd_dir)
+    assert a.lowrank % 32 == 0
+    main(a.art, a.hf, a.out, a.sd_dir, a.lowrank, a.keep)

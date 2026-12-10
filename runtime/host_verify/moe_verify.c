@@ -177,13 +177,25 @@ int main(int argc, char **argv) {
   const float *glog = (const float *)(g + 12 + 4 * T);
   const int32_t *gsel = (const int32_t *)(g + 12 + 4 * T + 4 * (size_t)T * V);
   float worst = 0, worst_same = 0;      // worst_same: positions before any expert choice differs
-  int argmax_ok = 0, sel_bad = 0, flip_pos = 0;
+  int argmax_ok = 0, sel_bad = 0, flip_pos = 0, top_kept = 0;
   for (int t = 0; t < T; t++) {
     moe_forward(&m, &s, gid[t], t);
     const float *want = glog + (size_t)t * V;
     int a = 0, b = 0, bad0 = sel_bad;
     float wt = 0;
+    if (m.rank) {                     // low-rank head: how many of the true top 40 it kept
+      static int top[40];
+      int n = 0;
+      for (int v = 0; v < V; v++) {
+        if (n == 40 && want[v] <= want[top[39]]) continue;
+        int j = n < 40 ? n++ : 39;
+        while (j > 0 && want[top[j - 1]] < want[v]) { top[j] = top[j - 1]; j--; }
+        top[j] = v;
+      }
+      for (int i = 0; i < 40; i++) top_kept += s.logits[top[i]] > -INFINITY;
+    }
     for (int v = 0; v < V; v++) {
+      if (s.logits[v] == -INFINITY) continue;
       float d = fabsf(s.logits[v] - want[v]);
       if (d > wt) wt = d;
       if (s.logits[v] > s.logits[a]) a = v;
@@ -200,6 +212,9 @@ int main(int argc, char **argv) {
     if (sel_bad == bad0) { if (!flip_pos && wt > worst_same) worst_same = wt; }
     else { flip_pos++; printf("  position %d: an expert choice differs (a near tie), max |logit diff| %.4f\n", t, wt); }
   }
+  if (m.rank)
+    printf("low-rank head (rank %d, keep %d): %.1f%% of the true top 40 kept\n", m.rank, m.keep,
+           100.0 * top_kept / (40.0 * T));
   printf("forward: %d positions, max |logit diff| %.4f (%.4f before any expert differs), top token "
          "agrees %d of %d, experts differ %d times at %d positions\n",
          T, worst, worst_same, argmax_ok, T, sel_bad, flip_pos);

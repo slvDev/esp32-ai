@@ -44,7 +44,10 @@
 //   56 layer table  60 final norm  64 output head  68 tokeniser  72 its bytes
 //   76 expert bytes  80 SD expert stride  84 SD embedding stride  88 bos  92 eos
 //   96 expert bits (3 or 4)  100 skip share (f32): a 2nd expert whose share of the two
-//   experts' weight is below this is left out (0: never)
+//   experts' weight is below this is left out (0: never)  104 head rank R (0: none)
+//  108 keep K  112 head A [vocab x R] (4-bit)  116 head B [R x dim] (float): A B is a rank-R
+//   copy of the output head; every token's scores come from it, then only the K best are
+//   scored with the full head and every other token gets -inf
 //  128 pinned: (layer x experts + expert, offset) pairs of uint32
 // Layer table: per layer, 7 uint32 offsets: attention norm, FFN norm, q, k, v, o (4-bit), router
 // (float [experts x dim]).
@@ -67,9 +70,11 @@
 
 typedef struct {
   int dim, n_layers, n_heads, n_kv, n_experts, top_k, ffn, vocab, group, n_pinned, bos, eos, expert_bits;
+  int rank, keep;
   float theta, eps, skip_share;
   uint32_t expert_bytes, sd_expert_stride, sd_embed_stride, tok_bytes;
-  const uint8_t *base, *tok, *head;
+  const uint8_t *base, *tok, *head, *head_a;
+  const float *head_b;
   const float *final_norm;
   const float *attn_norm[MOE_MAX_LAYERS], *ffn_norm[MOE_MAX_LAYERS], *router[MOE_MAX_LAYERS];
   const uint8_t *wq[MOE_MAX_LAYERS], *wk[MOE_MAX_LAYERS], *wv[MOE_MAX_LAYERS], *wo[MOE_MAX_LAYERS];
@@ -85,6 +90,9 @@ typedef struct {
   float *x, *h, *q, *k, *v, *att, *score, *a, *b, *y, *logits;
   int8_t *kcache, *vcache;              // int8, [layer][pos][kv heads x head dim]
   float *kscale, *vscale;               // one per [layer][pos][kv head]: max |value| / 127
+  float *z, *exact;                     // the low-rank head's: B h, and the kept tokens' scores
+  int *cand;                            // the kept tokens
+  uint8_t *rows;                        // their full-head rows, gathered
   float rope_cos[64], rope_sin[64];     // this position's, head dim / 2
   void *ctx;
   const uint8_t *(*get_expert)(void *ctx, int layer, int expert);
@@ -240,6 +248,13 @@ static int moe_load(MoeModel *m, const uint8_t *base) {
   m->eos = moe_u32(base + 92);
   m->expert_bits = (int)moe_u32(base + 96);
   memcpy(&m->skip_share, base + 100, 4);
+  m->rank = (int)moe_u32(base + 104);
+  m->keep = (int)moe_u32(base + 108);
+  if (m->rank) {
+    if (m->rank % 32 || m->rank > m->dim || m->keep < 1 || m->keep > m->vocab) return -1;
+    m->head_a = base + moe_u32(base + 112);
+    m->head_b = (const float *)(base + moe_u32(base + 116));
+  }
   if (m->expert_bits != 3 && m->expert_bits != 4) return -1;
   if (m->expert_bytes != 2 * moe_expert_mat_bytes(m, m->ffn, m->dim) + moe_expert_mat_bytes(m, m->dim, m->ffn)) return -1;
   for (int i = 0; i < m->n_pinned; i++) {
@@ -277,6 +292,14 @@ static int moe_state_init(MoeState *s, const MoeModel *m, int ctx_len, void *(*a
   s->vscale = s->kscale + slots * m->n_kv;
   s->kcache = (int8_t *)(s->vscale + slots * m->n_kv);
   s->vcache = s->kcache + slots * KVD;
+  if (m->rank) {
+    s->z = (float *)alloc((size_t)(m->rank + m->keep) * sizeof(float));
+    s->cand = (int *)alloc((size_t)m->keep * sizeof(int));
+    uint8_t *r = (uint8_t *)alloc(moe_q4_bytes(m->keep, D) + 16);
+    if (!s->z || !s->cand || !r) return -1;
+    s->exact = s->z + m->rank;
+    s->rows = r + (-(uintptr_t)r & 15);      // the vector kernels want 16-byte rows
+  }
   s->matvec = moe_matvec_q4;
   s->matvec3 = moe_matvec_q3;
   return 0;
@@ -305,6 +328,46 @@ static const uint8_t *moe_expert(const MoeModel *m, MoeState *s, int l, int e) {
   const uint8_t *p = m->pinned[l * m->n_experts + e];
   if (p) { s->pinned_uses++; return p; }
   return s->get_expert(s->ctx, l, e);
+}
+
+static void moe_heap_down(int *hp, int n, int i, const float *v) {
+  for (;;) {
+    int c = 2 * i + 1;
+    if (c >= n) return;
+    if (c + 1 < n && v[hp[c + 1]] < v[hp[c]]) c++;
+    if (v[hp[c]] >= v[hp[i]]) return;
+    int t = hp[i]; hp[i] = hp[c]; hp[c] = t;
+    i = c;
+  }
+}
+
+// The output head: every token's score, or with a low-rank head the K best exactly and -inf
+// for the rest (the sampler only draws from the top few).
+static void moe_head(const MoeModel *m, MoeState *s) {
+  int D = m->dim, V = m->vocab, R = m->rank, K = m->keep;
+  if (!R) { s->matvec(m->head, V, D, s->h, s->logits); return; }
+  for (int i = 0; i < R; i++) {
+    const float *b = m->head_b + (size_t)i * D;
+    float t = 0;
+    for (int j = 0; j < D; j++) t += b[j] * s->h[j];
+    s->z[i] = t;
+  }
+  float *lg = s->logits;
+  s->matvec(m->head_a, V, R, s->z, lg);       // rough scores
+  int *hp = s->cand;                          // a min-heap of the K best
+  for (int v = 0; v < K; v++) hp[v] = v;
+  for (int i = K / 2 - 1; i >= 0; i--) moe_heap_down(hp, K, i, lg);
+  for (int v = K; v < V; v++)
+    if (lg[v] > lg[hp[0]]) { hp[0] = v; moe_heap_down(hp, K, 0, lg); }
+  size_t rb = (size_t)D / 2, sb = (size_t)D / 16;
+  const uint8_t *scales = m->head + (size_t)V * rb;
+  for (int i = 0; i < K; i++) {
+    memcpy(s->rows + i * rb, m->head + (size_t)hp[i] * rb, rb);
+    memcpy(s->rows + K * rb + i * sb, scales + (size_t)hp[i] * sb, sb);
+  }
+  s->matvec(s->rows, K, D, s->h, s->exact);
+  for (int v = 0; v < V; v++) lg[v] = -INFINITY;
+  for (int i = 0; i < K; i++) lg[hp[i]] = s->exact[i];
 }
 
 // One token at position pos (0 .. ctx_len - 1). want_logits 0 skips the output head, for
@@ -456,7 +519,7 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
   }
   if (!want_logits) return;
   moe_rms(s->h, s->x, m->final_norm, D, m->eps);
-  s->matvec(m->head, m->vocab, D, s->h, s->logits);
+  moe_head(m, s);
 }
 
 static void moe_forward(const MoeModel *m, MoeState *s, int token, int pos) {

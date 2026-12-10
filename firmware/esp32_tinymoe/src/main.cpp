@@ -435,7 +435,7 @@ static void timedQ4(const uint8_t *w, int rows, int cols, const float *x, float 
   if (vectorOk) moe_s3_matvec4(w, rows, cols, x, y);
   else moe_matvec_q4(w, rows, cols, x, y);
   int64_t us = esp_timer_get_time() - t0;
-  if (rows == model.vocab) headUs += us; else if (model.expert_bits == 4 && (rows == model.ffn || cols == model.ffn)) expUs += us; else attnUs += us;
+  if (rows == model.vocab || (model.rank && rows == model.keep)) headUs += us; else if (model.expert_bits == 4 && (rows == model.ffn || cols == model.ffn)) expUs += us; else attnUs += us;
 }
 static void timedQ3(const uint8_t *w, int rows, int cols, const float *x, float *y) {
   int64_t t0 = esp_timer_get_time();
