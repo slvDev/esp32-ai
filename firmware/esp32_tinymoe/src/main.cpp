@@ -24,26 +24,28 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <errno.h>
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_random.h"
-#include "esp_vfs_fat.h"
-#include "driver/sdspi_host.h"
-#include "sdmmc_cmd.h"
 #include "moe.h"
 #include "moe_s3.h"
 #include "moe_tok.h"
 
 static const char *DEMO = "The best way to learn a new language is";
+// Optional, at byte 768 of core.bin (research/cardmoe/board_export.py writes it): "OPTS", a cap
+// on the PSRAM expert buffers (0: none), the card folder and the demo prompt.
+static const int OPTS = 768;
+static int maxBufs = 0;
+static char sdDir[40] = "/sd/tinymoe";
+static char demo[128];
 static const int CTX = 160;                 // attention cache length (tokens): room for one
                                             // more cached expert than 256 would leave
 static const int MAX_NEW = 120;
 static const float TEMPERATURE = 0.7f;
 static const int TOP_K = 40;
 static const size_t PSRAM_RESERVE = 256 * 1024;
-static const char *EXPERTS = "/sd/tinymoe/experts.bin";
-static const char *EMBED = "/sd/tinymoe/embed.bin";
 
 static MoeModel model;
 static MoeTok tok;
@@ -53,11 +55,14 @@ static int expertFd = -1, embedFd = -1;
 
 // ---- screen ------------------------------------------------------------------------------
 static void drawStatus(const char *s) {
+  int x = M5.Display.getCursorX(), y = M5.Display.getCursorY();   // where the answer goes on
   M5.Display.fillRect(0, 0, M5.Display.width(), 20, TFT_NAVY);
   M5.Display.setTextColor(TFT_WHITE, TFT_NAVY);
   M5.Display.setFont(&fonts::Font2);
   M5.Display.setCursor(4, 3);
   M5.Display.print(s);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(x, y);
 }
 
 static void screenStatus(const char *fmt, ...) {
@@ -268,11 +273,14 @@ static const uint8_t *getExpert(void *, int l, int e) {
   }
 }
 
+static char readErr[48];                     // why the last readAt failed, for the status line
+
 static bool readAt(int fd, size_t off, uint8_t *dst, size_t n) {
-  if (lseek(fd, off, SEEK_SET) != (off_t)off) return false;
+  off_t at = lseek(fd, off, SEEK_SET);
+  if (at != (off_t)off) { snprintf(readErr, sizeof readErr, "seek %ld errno %d", (long)at, errno); return false; }
   while (n) {
     ssize_t r = read(fd, dst, n);
-    if (r <= 0) return false;
+    if (r <= 0) { snprintf(readErr, sizeof readErr, "read %d of %u errno %d", (int)r, (unsigned)n, errno); return false; }
     dst += r;
     n -= r;
   }
@@ -282,47 +290,33 @@ static bool readAt(int fd, size_t off, uint8_t *dst, size_t n) {
 static void getEmbed(void *, int token, uint8_t *row) {
   int64_t t0 = esp_timer_get_time();
   if (!readAt(embedFd, (size_t)token * model.sd_embed_stride, row, moe_embed_row_bytes(&model))) {
-    status("SD read failed: embedding row %d", token);
+    status("SD read failed: embedding row %d, fd %d, %s", token, embedFd, readErr);
     while (1) delay(1000);
   }
   embedUs += esp_timer_get_time() - t0;
 }
 
-// ESP-IDF's SD SPI driver reads about 10% faster than Arduino's SD library. It is mounted
-// the way firmware/benchmarks/sd does, which works on this board: SPI.begin and Arduino's
-// SD.begin first, then SD.end and the IDF mount at 20 MHz (above that the driver's
-// high-speed switch fails). The card shares its bus with the screen, and GPIO 35 is both the
-// card's data out and the screen's data/command line. The IDF mount alone hung at boot;
-// which of the earlier steps it needs has not been isolated.
-// If the IDF mount fails, Arduino's library is mounted again instead.
-static sdmmc_card_t *card;
+// The card shares its SPI bus with the screen, and GPIO 35 is both the card's data out and the
+// screen's data/command line. Arduino's SD library leaves the screen working. ESP-IDF's SD SPI
+// driver read about 10% faster, but once it mounted the card nothing more reached the screen.
 static const char *sdDriver = "none";
 
 static bool mountSd() {
   SPI.begin(36, 35, 37, 4);                     // shared with the screen; chip select 4
   if (!SD.begin(4, SPI, 25000000, "/sd", 5, false)) return false;
-  SD.end();
-  sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-  host.slot = SPI2_HOST;
-  host.max_freq_khz = 20000;
-  sdspi_device_config_t dev = SDSPI_DEVICE_CONFIG_DEFAULT();
-  dev.gpio_cs = GPIO_NUM_4;
-  dev.host_id = SPI2_HOST;
-  esp_vfs_fat_sdmmc_mount_config_t mc;
-  memset(&mc, 0, sizeof mc);
-  mc.max_files = 5;
-  mc.allocation_unit_size = 16 * 1024;
-  if (esp_vfs_fat_sdspi_mount("/sd", &host, &dev, &mc, &card) == ESP_OK) { sdDriver = "ESP-IDF"; return true; }
-  if (SD.begin(4, SPI, 25000000, "/sd", 5, false)) { sdDriver = "Arduino"; return true; }
-  return false;
+  sdDriver = "Arduino";
+  return true;
 }
 
 static bool openSdFiles() {
   waitIdle();
   if (expertFd >= 0) close(expertFd);
   if (embedFd >= 0) close(embedFd);
-  expertFd = open(EXPERTS, O_RDONLY);
-  embedFd = open(EMBED, O_RDONLY);
+  char path[64];
+  snprintf(path, sizeof path, "%s/experts.bin", sdDir);
+  expertFd = open(path, O_RDONLY);
+  snprintf(path, sizeof path, "%s/embed.bin", sdDir);
+  embedFd = open(path, O_RDONLY);
   struct stat a, b;
   bool ok = expertFd >= 0 && embedFd >= 0 && !fstat(expertFd, &a) && !fstat(embedFd, &b) &&
             (size_t)a.st_size >= (size_t)model.n_layers * model.n_experts * model.sd_expert_stride &&
@@ -359,9 +353,9 @@ static void put(const char *args) {
   if (embedFd >= 0) { close(embedFd); embedFd = -1; }
   filesOk = false;
   for (int i = 0; i < nBufs; i++) { bufs[i].state = EMPTY; bufs[i].key = -1; }
-  mkdir("/sd/tinymoe", 0777);
-  char path[48], tmp[64], crcPath[64];
-  snprintf(path, sizeof path, "/sd/tinymoe/%s", name);
+  mkdir(sdDir, 0777);
+  char path[64], tmp[72], crcPath[72];
+  snprintf(path, sizeof path, "%s/%s", sdDir, name);
   snprintf(tmp, sizeof tmp, "%s.tmp", path);
   snprintf(crcPath, sizeof crcPath, "%s.crc", path);
   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -402,8 +396,8 @@ static void put(const char *args) {
 static void statFiles() {
   const char *names[] = {"experts.bin", "embed.bin"};
   for (const char *n : names) {
-    char path[48], crcPath[64], line[48] = "";
-    snprintf(path, sizeof path, "/sd/tinymoe/%s", n);
+    char path[64], crcPath[72], line[48] = "";
+    snprintf(path, sizeof path, "%s/%s", sdDir, n);
     snprintf(crcPath, sizeof crcPath, "%s.crc", path);
     struct stat s;
     long size = stat(path, &s) ? -1 : (long)s.st_size;
@@ -509,6 +503,7 @@ static void *ps(size_t n) { return heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPI
 void setup() {
   Serial.setRxBufferSize(65536);
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);   // with nothing reading the USB port, each write would wait 100 ms
   M5.begin();
   Serial.println("setup: screen up");
   M5.Display.setRotation(1);
@@ -521,11 +516,22 @@ void setup() {
     status("No model in flash: pio run -t upload_model");
   } else {
     modelOk = true;
+    const uint8_t *o = (const uint8_t *)base + OPTS;
+    if (!memcmp(o, "OPTS", 4)) {
+      maxBufs = (int)moe_u32(o + 4);
+      snprintf(sdDir, sizeof sdDir, "/sd/%.31s", (const char *)o + 8);
+      snprintf(demo, sizeof demo, "%.127s", (const char *)o + 40);
+    }
   }
   Serial.println("setup: model mapped");
   sdOk = mountSd();
   Serial.printf("setup: SD %s (%s driver)\n", sdOk ? "mounted" : "not found", sdDriver);
   if (!modelOk) return;
+  if (model.dim > MOE_S3_MAX_COLS || model.ffn > MOE_S3_MAX_COLS) {
+    status("Model too wide for this build: pio run -e wide");
+    modelOk = false;
+    return;
+  }
   if (moe_state_init(&st, &model, CTX, ps)) { status("Out of PSRAM"); modelOk = false; return; }
   st.get_expert = getExpert;
   st.get_embed = getEmbed;
@@ -547,6 +553,7 @@ void setup() {
   size_t freePs = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
   nBufs = (int)((freePs > PSRAM_RESERVE ? freePs - PSRAM_RESERVE : 0) / model.expert_bytes);
   if (nBufs > MAX_BUFS) nBufs = MAX_BUFS;
+  if (maxBufs > 0 && nBufs > maxBufs) nBufs = maxBufs;
   for (int i = 0; i < nBufs; i++) {
     bufs[i] = {-1, EMPTY, 0, 0, 0, 0, (uint8_t *)ps(model.expert_bytes)};
     if (!bufs[i].p) { nBufs = i; break; }
@@ -582,7 +589,7 @@ void loop() {
   M5.update();
   if (modelOk && M5.Touch.getDetail().wasClicked()) {
     if (!filesOk && !openSdFiles()) status("SD card: no model files");
-    else generate(DEMO);
+    else generate(demo[0] ? demo : DEMO);
   }
   delay(5);
 }

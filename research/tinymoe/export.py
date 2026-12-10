@@ -114,7 +114,9 @@ def tokeniser(tok_json):
     return out, vocab["<s>"], vocab["</s>"]
 
 
-def main(art, hf="hf"):
+def main(art, hf="hf", out=None, sd_dir=None):
+    dst = f"{art}/{out}" if out else art      # where core.bin, sd/ and the goldens go
+    os.makedirs(dst, exist_ok=True)
     model = Model(f"{art}/{hf}")
     W, L, E = model.W, model.L, model.E
     tok = Tokenizer.from_file(f"{art}/{hf}/tokenizer.json")
@@ -165,17 +167,19 @@ def main(art, hf="hf"):
     hdr += b"".join(struct.pack("<II", i, o) for i, o, _ in pinned)
     assert len(hdr) <= HEADER
     core.b[:len(hdr)] = hdr
+    if sd_dir:                                  # the board options block (firmware main.cpp)
+        core.b[768:768 + 168] = struct.pack("<4sI32s128s", b"OPTS", 0, sd_dir.encode(), b"")
     assert len(core.b) <= PARTITION
-    open(f"{art}/core.bin", "wb").write(core.b)
+    open(f"{dst}/core.bin", "wb").write(core.b)
 
-    os.makedirs(f"{art}/sd", exist_ok=True)
+    os.makedirs(f"{dst}/sd", exist_ok=True)
     assert one <= SD_EXPERT_STRIDE
-    with open(f"{art}/sd/experts.bin", "wb") as f:
+    with open(f"{dst}/sd/experts.bin", "wb") as f:
         for l in range(L):
             for e in range(E):
                 b = expert_bytes(W, l, e)
                 f.write(b + bytes(SD_EXPERT_STRIDE - len(b)))
-    with open(f"{art}/sd/embed.bin", "wb") as f:
+    with open(f"{dst}/sd/embed.bin", "wb") as f:
         q, s = quant(W["model.embed_tokens.weight"])
         for r in range(model.V):
             b = pack_embed(q[r:r + 1], s[r:r + 1])
@@ -193,18 +197,18 @@ def main(art, hf="hf"):
             f.write(np.array(g_ids, "<i4").tobytes())
             f.write(logits.numpy().astype("<f4").tobytes())
             f.write(sel.numpy().astype("<i4").tobytes())
-    golden(f"{art}/golden.bin", logits, sel)
+    golden(f"{dst}/golden.bin", logits, sel)
     # The same with matvec inputs rounded to int8 as the board's vector path does
     # (runtime/moe_s3.h), for the host check built with -DMOE_VERIFY_S3.
     qm.act8 = True
     t = []
     logits8 = qm.forward(g_ids, t)
-    golden(f"{art}/golden_s3.bin", logits8, torch.stack(t, 1).to(torch.int32))
+    golden(f"{dst}/golden_s3.bin", logits8, torch.stack(t, 1).to(torch.int32))
     qm.act8 = False
     tests = ["The best way to learn a new language is", "Hello world", "  two  spaces\nand a line",
              "café, naïve, 3.14159 and 2026", "emoji 🙂 and 日本語", "Photosynthesis", "", "x",
              "▁already", "tab\there \x01 control", text[:2000]]
-    with open(f"{art}/tok_golden.txt", "w") as f, open(f"{art}/tok_golden.bin", "wb") as fb:
+    with open(f"{dst}/tok_golden.txt", "w") as f, open(f"{dst}/tok_golden.bin", "wb") as fb:
         for s in tests:
             ids_s = tok.encode(s, add_special_tokens=False).ids
             f.write(json.dumps({"text": s, "ids": ids_s}) + "\n")
@@ -222,5 +226,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("art")
     ap.add_argument("--hf", default="hf", help="folder under art with the weights (hf_ft: finetune.py's)")
+    ap.add_argument("--out", help="folder under art to write to (default: art itself)")
+    ap.add_argument("--sd-dir", help="card folder the board reads (default /tinymoe)")
     a = ap.parse_args()
-    main(a.art, a.hf)
+    main(a.art, a.hf, a.out, a.sd_dir)

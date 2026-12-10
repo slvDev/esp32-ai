@@ -26,7 +26,9 @@ void moe_s3_dot3(const uint8_t *w, const int8_t *x, int32_t *out, uint32_t rows,
 }
 #endif
 
-#define MOE_S3_MAX_COLS 1024
+#ifndef MOE_S3_MAX_COLS
+#define MOE_S3_MAX_COLS 1024                  // the widest matrix input; a dense TinyMoE (1,536)
+#endif                                        // builds with -DMOE_S3_MAX_COLS=2048
 #define MOE_S3_BLOCK 32                       // rows per kernel call
 
 static int8_t moe_s3_xq[MOE_S3_MAX_COLS] __attribute__((aligned(16)));

@@ -10,14 +10,15 @@
 // TTK1, little endian: "TTK1", vocab, merges, characters, then offsets of the piece offsets
 // (uint32 [vocab + 1]), the pieces (UTF-8, back to back), the merges (uint32 left << 16 |
 // right, uint16 rank, uint16 result; sorted) and the characters (uint32 code point, uint32
-// id; sorted), then the ids of <0x00>, <unk>, <s> and </s>.
+// id; sorted), then the ids of <0x00>, <unk>, <s> and </s>, then flags: 1 means no U+2581 is
+// put in front (byte-level vocabularies, research/cardmoe/board_export.py).
 #pragma once
 #include <stdint.h>
 #include <string.h>
 
 typedef struct {
   const uint8_t *base;
-  int vocab, n_merges, n_chars, byte0, unk, bos, eos;
+  int vocab, n_merges, n_chars, byte0, unk, bos, eos, flags;
   const uint8_t *offs, *pieces, *merges, *chars;
 } MoeTok;
 
@@ -39,6 +40,7 @@ static int moe_tok_load(MoeTok *t, const uint8_t *p) {
   t->unk = moe_tok_u32(p + 36);
   t->bos = moe_tok_u32(p + 40);
   t->eos = moe_tok_u32(p + 44);
+  t->flags = moe_tok_u32(p + 48);
   return 0;
 }
 
@@ -93,7 +95,7 @@ static int moe_tok_encode(const MoeTok *t, const char *text, int n, int *ids, in
   // U+2581 first, unless the text starts with a space or U+2581 already.
   int starts = text[0] == ' ' || (n >= 3 && (uint8_t)text[0] == 0xE2 && (uint8_t)text[1] == 0x96 &&
                                   (uint8_t)text[2] == 0x81);
-  if (!starts) {
+  if (!starts && !(t->flags & 1)) {
     if (max < 1) return -1;
     ids[count++] = moe_tok_char(t, 0x2581);
   }

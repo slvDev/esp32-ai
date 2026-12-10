@@ -6,6 +6,7 @@ import os
 
 MODEL_OFFSET = "0x190000"
 core = os.path.normpath(os.path.join(env.subst("$PROJECT_DIR"), "..", "..", "artifacts", "tinymoe", "core.bin"))
+core = os.environ.get("TINYMOE_CORE", core)   # another export, such as research/cardmoe/board_export.py's
 
 
 def upload_model(source, target, env):
