@@ -581,6 +581,10 @@ void setup() {
   st.release = release;
   st.prefetch_k = 1;
   st.kept_only = 1;
+#ifdef TINYMOE_NO_VECTOR                          // plain C only, to time against the PIE kernels
+  vectorOk = false;
+  Serial.println("setup: vector kernels off (TINYMOE_NO_VECTOR), using plain C");
+#endif
 #ifdef TINYMOE_SELFTEST
   // A check on the build, not the chip: the same build always gives the same answer, so this
   // only runs in the debug environment (pio run -e debug).
