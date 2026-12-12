@@ -464,6 +464,13 @@ static void timedQ3(const uint8_t *w, int rows, int cols, const float *x, float 
   expUs += esp_timer_get_time() - t0;
 }
 
+static void timedQ2(const uint8_t *w, int rows, int cols, const float *x, float *y) {
+  int64_t t0 = esp_timer_get_time();
+  if (vectorOk) moe_s3_matvec2(w, rows, cols, x, y);
+  else moe_matvec_q2(w, rows, cols, x, y);
+  expUs += esp_timer_get_time() - t0;
+}
+
 static void resetStats() {
   headUs = attnUs = expUs = fwdUs = sampleUs = showUs = 0;
   moe_attn_core_us = moe_head_extra_us = 0;
@@ -584,6 +591,7 @@ void setup() {
 #endif
   st.matvec = timedQ4;
   st.matvec3 = timedQ3;                            // one guess a layer: simulated 4.8 s a token, two 5.2
+  st.matvec2 = timedQ2;
   size_t freePs = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
   nBufs = (int)((freePs > PSRAM_RESERVE ? freePs - PSRAM_RESERVE : 0) / model.expert_bytes);
   if (nBufs > MAX_BUFS) nBufs = MAX_BUFS;

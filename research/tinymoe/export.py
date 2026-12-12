@@ -22,7 +22,8 @@ huggingface.co/FlameF0X/TinyMoE-100m-2x8-retrained) and writes:
 
 Every matrix is 4-bit with one fp16 scale per 32 weights (mixtral.pack; the embedding,
 mixtral.pack_embed), except the
-experts, which are 3-bit (mixtral.pack3) when mixtral.EXPERT_BITS is 3; the routers and
+experts, which are 3-bit (mixtral.pack3) or 2-bit (mixtral.pack2) when mixtral.EXPERT_BITS
+(TINYMOE_EXPERT_BITS) is 3 or 2; the routers and
 norms stay float. The layout is documented in runtime/moe.h, which reads it.
 """
 import json
@@ -35,7 +36,7 @@ import torch
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mixtral import (Model, quant, dequant, quant3, pack, pack3, pack_embed, clean_wikitext, GROUP,  # noqa: E402
+from mixtral import (Model, quant, dequant, quant2, quant3, pack, pack2, pack3, pack_embed, clean_wikitext, GROUP,  # noqa: E402
                      EXPERT_BITS, SKIP_SHARE)
 
 PARTITION = 0xE60000           # the "model" partition in firmware/esp32_tinymoe/partitions.csv
@@ -68,6 +69,8 @@ def mat(t):
 
 
 def expert_mat(t):
+    if EXPERT_BITS == 2:
+        return pack2(*quant2(t))
     return pack3(*quant3(t)) if EXPERT_BITS == 3 else mat(t)
 
 

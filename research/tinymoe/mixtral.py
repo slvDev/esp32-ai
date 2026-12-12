@@ -6,6 +6,7 @@ the weights the board runs.
 """
 import json
 import math
+import os
 import re
 import struct
 
@@ -14,7 +15,8 @@ import torch
 
 torch.set_grad_enabled(False)
 GROUP = 32                     # weights per scale
-EXPERT_BITS = 3                # the experts' width; everything else is 4-bit
+EXPERT_BITS = int(os.environ.get("TINYMOE_EXPERT_BITS", 3))  # the experts' width (3, or 2 to
+                               # try); everything else is 4-bit. The board runs 3 only.
 SKIP_SHARE = 0.2               # below this share of the routing weight, a 2nd expert is
                                # skipped: on WikiText +0.014 loss, 38% of 2nd experts unread
 
@@ -55,7 +57,8 @@ class Model:
         m = type(self).__new__(type(self))
         m.__dict__.update(self.__dict__)
         m.W = {k: (v if v.dim() != 2 or k.endswith("gate.weight") else
-                   dequant3(*quant3(v)) if ".experts." in k and EXPERT_BITS == 3 else dequant(*quant(v)))
+                   dequant3(*quant3(v)) if ".experts." in k and EXPERT_BITS == 3 else
+                   dequant2(*quant2(v)) if ".experts." in k and EXPERT_BITS == 2 else dequant(*quant(v)))
                for k, v in self.W.items()}
         return m
 
@@ -204,6 +207,37 @@ def dequant3(q, s):
     return ((q.reshape(r, c // GROUP, GROUP).float() + 0.5) * s.float()[..., None]).reshape(r, c)
 
 
+CLIPS2 = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4)
+
+
+def quant2(w):
+    """As quant3 with 2 bits: code -2..1, a weight is (code + 0.5) x scale, so the 4 levels
+    are +-0.5 and +-1.5 scales. Clipping matters more with so few levels, so the ratios
+    tried go lower. pack2 lays it out for the board."""
+    r, c = w.shape
+    assert c % GROUP == 0
+    g = w.reshape(r, c // GROUP, GROUP)
+    amax = g.abs().amax(-1, keepdim=True)
+    best_q = best_s = err = None
+    for clip in CLIPS2:
+        s = (amax * clip / 1.5).to(torch.float16)
+        s[s == 0] = 1
+        sf = s.float()
+        q = torch.clamp(torch.round(g / sf - 0.5), -2, 1)
+        e = (((q + 0.5) * sf - g) ** 2).sum(-1, keepdim=True)
+        if best_q is None:
+            best_q, best_s, err = q, s, e
+        else:
+            take = e < err
+            best_q = torch.where(take, q, best_q)
+            best_s = torch.where(take, s, best_s)
+            err = torch.minimum(e, err)
+    return best_q.to(torch.int8).reshape(r, c), best_s[..., 0]
+
+
+dequant2 = dequant3                    # the same (code + 0.5) x scale
+
+
 def pack3(q, s):
     """The board's 3-bit layout, for the ESP32-S3's vector unit. A code d (-4..3) is split
     as d = 2p + q, p = d >> 1 (-2..1, two's complement) and q = d & 1. Per row, every 128
@@ -219,6 +253,20 @@ def pack3(q, s):
     P1 = sum(p[:, :, 4 + i, :] << (2 * i) for i in range(4))
     Q = sum(b[:, :, i, :] << i for i in range(8))
     out = np.stack([P0, P1, Q], 2).astype(np.uint8)                   # [row, block, 3, 16]
+    return out.tobytes() + s.numpy().astype("<f2").tobytes()
+
+
+def pack2(q, s):
+    """The board's 2-bit layout: pack3's P0 and P1 without Q. A code p (-2..1, two's
+    complement) for column 16i + k (i 0..7, k 0..15) of each 128 columns of a row sits in
+    byte k of P0 (i < 4) or P1 (i >= 4) at bits 2(i % 4) .. 2(i % 4) + 1, so 128 columns take
+    32 bytes. Then the fp16 scales, row by row."""
+    r, c = q.shape
+    assert c % 128 == 0
+    p = q.numpy().astype(np.int16).reshape(r, c // 128, 8, 16) & 3   # [row, block, i, k]
+    P0 = sum(p[:, :, i, :] << (2 * i) for i in range(4))
+    P1 = sum(p[:, :, 4 + i, :] << (2 * i) for i in range(4))
+    out = np.stack([P0, P1], 2).astype(np.uint8)                       # [row, block, 2, 16]
     return out.tobytes() + s.numpy().astype("<f2").tobytes()
 
 

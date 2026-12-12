@@ -1,9 +1,12 @@
-// ESP32-S3 vector matvecs for moe.h: the 4-bit (moe_matvec_q4) and 3-bit (moe_matvec_q3)
-// layouts, on the chip's PIE unit (moe_s3_dot.S). Plug them into moe.h's hooks:
+// ESP32-S3 vector matvecs for moe.h: the 4-bit (moe_matvec_q4), 3-bit (moe_matvec_q3) and
+// 2-bit (moe_matvec_q2) layouts, on the chip's PIE unit (moe_s3_dot.S). Plug them into
+// moe.h's hooks:
 //
 //   #include "moe.h"
 //   #include "moe_s3.h"            // and build moe_s3_dot.S with the app
-//   if (moe_s3_selftest() == 0) { s.matvec = moe_s3_matvec4; s.matvec3 = moe_s3_matvec3; }
+//   if (moe_s3_selftest() == 0) {
+//     s.matvec = moe_s3_matvec4; s.matvec3 = moe_s3_matvec3; s.matvec2 = moe_s3_matvec2;
+//   }
 //
 // Each matvec rounds its input to int8 once, one scale per 32 values (a single scale for
 // the whole vector lets one large activation coarsen all the others: 4% error against 0.5%),
@@ -21,6 +24,7 @@ extern "C" {
 #if defined(__XTENSA__)
 void moe_s3_dot4(const uint8_t *w, const int8_t *x, int32_t *out, uint32_t rows, uint32_t chunks);
 void moe_s3_dot3(const uint8_t *w, const int8_t *x, int32_t *out, uint32_t rows, uint32_t blocks);
+void moe_s3_dot2(const uint8_t *w, const int8_t *x, int32_t *out, uint32_t rows, uint32_t blocks);
 #endif
 #ifdef __cplusplus
 }
@@ -57,6 +61,17 @@ static void moe_s3_dot3_c(const uint8_t *w, const int8_t *x, int32_t *out, int r
       }
 }
 
+static void moe_s3_dot2_c(const uint8_t *w, const int8_t *x, int32_t *out, int rows, int blocks) {
+  for (int r = 0; r < rows; r++)
+    for (int b = 0; b < blocks; b++, w += 32)
+      for (int g = 0; g < 4; g++) {
+        int32_t acc = 0;
+        for (int i = 2 * g; i < 2 * g + 2; i++)
+          for (int k = 0; k < 16; k++) acc += moe_q2_code(w, i, k) * x[128 * b + 16 * i + k];
+        *out++ = acc;
+      }
+}
+
 static inline void moe_s3_dots4(const uint8_t *w, const int8_t *x, int32_t *out, int rows, int chunks) {
 #if defined(__XTENSA__)
   moe_s3_dot4(w, x, out, (uint32_t)rows, (uint32_t)chunks);
@@ -70,6 +85,14 @@ static inline void moe_s3_dots3(const uint8_t *w, const int8_t *x, int32_t *out,
   moe_s3_dot3(w, x, out, (uint32_t)rows, (uint32_t)blocks);
 #else
   moe_s3_dot3_c(w, x, out, rows, blocks);
+#endif
+}
+
+static inline void moe_s3_dots2(const uint8_t *w, const int8_t *x, int32_t *out, int rows, int blocks) {
+#if defined(__XTENSA__)
+  moe_s3_dot2(w, x, out, (uint32_t)rows, (uint32_t)blocks);
+#else
+  moe_s3_dot2_c(w, x, out, rows, blocks);
 #endif
 }
 
@@ -114,9 +137,9 @@ static void moe_s3_matvec4(const uint8_t *w, int rows, int cols, const float *x,
   }
 }
 
-// 3-bit weights are (d + 0.5) x scale, so a group's dot is (2 dot_d + sum x) / 2 x scale.
-// The 1/2 is folded into the activation scales.
-static void moe_s3_matvec3(const uint8_t *w, int rows, int cols, const float *x, float *y) {
+// 3-bit and 2-bit weights are (d + 0.5) x scale, so a group's dot is (2 dot_d + sum x) / 2 x
+// scale. The 1/2 is folded into the activation scales.
+static void moe_s3_matvec_low(const uint8_t *w, int rows, int cols, const float *x, float *y, int bits) {
   int groups = cols / 32;
   moe_s3_quant(x, cols);
   int32_t xsum[MOE_S3_MAX_COLS / 32];
@@ -127,10 +150,12 @@ static void moe_s3_matvec3(const uint8_t *w, int rows, int cols, const float *x,
     xsum[g] = t;
     xs[g] = moe_s3_xs[g] * 0.5f;
   }
-  const uint8_t *scales = w + (size_t)rows * cols * 3 / 8;
+  size_t row_bytes = (size_t)cols * bits / 8;
+  const uint8_t *scales = w + (size_t)rows * row_bytes;
   for (int r0 = 0; r0 < rows; r0 += MOE_S3_BLOCK) {
     int n = rows - r0 < MOE_S3_BLOCK ? rows - r0 : MOE_S3_BLOCK;
-    moe_s3_dots3(w + (size_t)r0 * cols * 3 / 8, moe_s3_xq, moe_s3_d, n, cols / 128);
+    if (bits == 3) moe_s3_dots3(w + r0 * row_bytes, moe_s3_xq, moe_s3_d, n, cols / 128);
+    else moe_s3_dots2(w + r0 * row_bytes, moe_s3_xq, moe_s3_d, n, cols / 128);
     for (int i = 0; i < n; i++) {
       const uint8_t *s = scales + (size_t)(r0 + i) * groups * 2;
       const int32_t *d = moe_s3_d + i * groups;
@@ -142,8 +167,16 @@ static void moe_s3_matvec3(const uint8_t *w, int rows, int cols, const float *x,
   }
 }
 
-// The kernels against the C dot products on pseudo-random weights and activations, both
-// layouts, extreme values included. Returns 0, or the number of mismatching dots.
+static void moe_s3_matvec3(const uint8_t *w, int rows, int cols, const float *x, float *y) {
+  moe_s3_matvec_low(w, rows, cols, x, y, 3);
+}
+
+static void moe_s3_matvec2(const uint8_t *w, int rows, int cols, const float *x, float *y) {
+  moe_s3_matvec_low(w, rows, cols, x, y, 2);
+}
+
+// The kernels against the C dot products on pseudo-random weights and activations, all
+// three layouts, extreme values included. Returns 0, or the number of mismatching dots.
 static int moe_s3_selftest(void) {
   enum { ROWS = 8, COLS = 768 };
   static uint8_t w[ROWS * COLS / 2] __attribute__((aligned(16)));
@@ -161,5 +194,8 @@ static int moe_s3_selftest(void) {
   moe_s3_dots3(w, moe_s3_xq, a, ROWS * 4 / 3, COLS / 128);   // 3-bit rows are 3/4 the bytes
   moe_s3_dot3_c(w, moe_s3_xq, b, ROWS * 4 / 3, COLS / 128);
   for (int i = 0; i < (ROWS * 4 / 3) * COLS / 32; i++) bad += a[i] != b[i];
+  moe_s3_dots2(w, moe_s3_xq, a, ROWS * 2, COLS / 128);       // 2-bit rows are half the bytes
+  moe_s3_dot2_c(w, moe_s3_xq, b, ROWS * 2, COLS / 128);
+  for (int i = 0; i < ROWS * 2 * COLS / 32; i++) bad += a[i] != b[i];
   return bad;
 }

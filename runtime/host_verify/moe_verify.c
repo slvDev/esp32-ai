@@ -162,6 +162,7 @@ int main(int argc, char **argv) {
   if (moe_s3_selftest()) { fprintf(stderr, "moe_s3 self-test failed\n"); return 1; }
   s.matvec = moe_s3_matvec4;
   s.matvec3 = moe_s3_matvec3;
+  s.matvec2 = moe_s3_matvec2;
   printf("using moe_s3.h's int8-activation matvecs\n");
 #endif
   s.release = hk_release;

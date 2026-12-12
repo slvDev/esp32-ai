@@ -39,18 +39,20 @@ from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from finetune import DEV, Net, save_safetensors  # noqa: E402
-from mixtral import load_safetensors, clean_wikitext  # noqa: E402
+from mixtral import load_safetensors, clean_wikitext, EXPERT_BITS  # noqa: E402
 
 torch.set_grad_enabled(True)
 
 
 class DenseNet(Net):
-    """Net with one always-run feed-forward block a layer (the converted model)."""
+    """Net with one always-run feed-forward block a layer (the converted model). Its weights
+    are rounded to EXPERT_BITS (3, or 2 with TINYMOE_EXPERT_BITS=2 to measure)."""
 
     def experts(self, l, h):
         p = f"model.layers.{l}.block_sparse_moe.experts.0."
-        g = F.silu(h @ self.w(p + "w1.weight", 3).T) * (h @ self.w(p + "w3.weight", 3).T)
-        return g @ self.w(p + "w2.weight", 3).T
+        b = EXPERT_BITS
+        g = F.silu(h @ self.w(p + "w1.weight", b).T) * (h @ self.w(p + "w3.weight", b).T)
+        return g @ self.w(p + "w2.weight", b).T
 
 
 @torch.no_grad()

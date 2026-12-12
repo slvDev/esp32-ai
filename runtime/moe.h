@@ -35,7 +35,8 @@
 // d -4..3, split as d = 2p + q (p = d >> 1, q = d & 1). Every 128 columns of a row take 48
 // bytes, three 16-byte vectors P0, P1, Q: column 16i + k (i 0..7) has its p in byte k of P0
 // (i < 4) or P1 (i >= 4) at bits 2(i % 4) .. 2(i % 4) + 1, and its q at bit i of byte k of
-// Q. Then the same fp16 scales. The input embedding's rows (embed.bin) are 4-bit in the
+// Q. Then the same fp16 scales. Or 2-bit: a weight is (p + 0.5) x scale, p -2..1, in P0 and
+// P1 as above with no Q, so every 128 columns take 32 bytes. The input embedding's rows (embed.bin) are 4-bit in the
 // plain layout: two codes a byte, even column in the low nibble, stored + 8, then scales.
 //
 // File layout, little endian. Header (offsets from the file's start):
@@ -43,7 +44,7 @@
 //   32 ffn  36 vocab  40 group (32)  44 rope theta (f32)  48 rms eps (f32)  52 pinned count
 //   56 layer table  60 final norm  64 output head  68 tokeniser  72 its bytes
 //   76 expert bytes  80 SD expert stride  84 SD embedding stride  88 bos  92 eos
-//   96 expert bits (3 or 4)  100 skip share (f32): a 2nd expert whose share of the two
+//   96 expert bits (2, 3 or 4)  100 skip share (f32): a 2nd expert whose share of the two
 //   experts' weight is below this is left out (0: never)  104 head rank R (0: none)
 //  108 keep K  112 head A [vocab x R] (4-bit)  116 head B [R x dim] (float): A B is a rank-R
 //   copy of the output head; every token's scores come from it, then only the K best are
@@ -127,6 +128,7 @@ typedef struct {
   int prefetch_k;
   MoeMatvec matvec;                     // 4-bit matrices
   MoeMatvec matvec3;                    // 3-bit experts
+  MoeMatvec matvec2;                    // 2-bit experts
   int recent[MOE_RECENT];               // the last tokens, by position
   float *route;                         // the token router's scores, [layer][expert]
   int chosen[MOE_MAX_LAYERS][MOE_MAX_TOPK];   // the last token's experts, for tests and stats
@@ -232,8 +234,42 @@ static void moe_matvec_q3(const uint8_t *w, int rows, int cols, const float *x, 
 
 static size_t moe_q3_bytes(int rows, int cols) { return (size_t)rows * cols * 3 / 8 + (size_t)rows * cols / 16; }
 
+// A 2-bit code p (-2..1): column 16i + k of a 32-byte block.
+static inline int moe_q2_code(const uint8_t *blk, int i, int k) {
+  int p = blk[(i >> 2) * 16 + k] >> (2 * (i & 3)) & 3;
+  return p >= 2 ? p - 4 : p;
+}
+
+// The scalar 2-bit matvec, for rows r0 .. r1 - 1.
+static void moe_matvec_q2_rows(const uint8_t *w, int rows, int cols, const float *x, float *y, int r0, int r1) {
+  const uint8_t *scales = w + (size_t)rows * cols / 4;
+  int groups = cols / 32;
+  for (int r = r0; r < r1; r++) {
+    const uint8_t *blk = w + (size_t)r * cols / 4;
+    const uint8_t *s = scales + (size_t)r * groups * 2;
+    float sum = 0;
+    for (int b = 0; b < cols / 128; b++, blk += 32)
+      for (int gi = 0; gi < 4; gi++) {
+        const float *xg = x + b * 128 + gi * 32;
+        float acc = 0;
+        for (int i = 0; i < 2; i++)
+          for (int k = 0; k < 16; k++) acc += ((float)moe_q2_code(blk, 2 * gi + i, k) + 0.5f) * xg[16 * i + k];
+        int g = b * 4 + gi;
+        sum += acc * moe_f16((uint16_t)(s[2 * g] | s[2 * g + 1] << 8));
+      }
+    y[r] = sum;
+  }
+}
+
+static void moe_matvec_q2(const uint8_t *w, int rows, int cols, const float *x, float *y) {
+  moe_matvec_q2_rows(w, rows, cols, x, y, 0, rows);
+}
+
+static size_t moe_q2_bytes(int rows, int cols) { return (size_t)rows * cols / 4 + (size_t)rows * cols / 16; }
+
 static size_t moe_expert_mat_bytes(const MoeModel *m, int rows, int cols) {
-  return m->expert_bits == 3 ? moe_q3_bytes(rows, cols) : moe_q4_bytes(rows, cols);
+  return m->expert_bits == 3 ? moe_q3_bytes(rows, cols) : m->expert_bits == 2 ? moe_q2_bytes(rows, cols)
+                                                                              : moe_q4_bytes(rows, cols);
 }
 
 // Returns 0, or -1 for a file this runtime does not read.
@@ -296,7 +332,7 @@ static int moe_load(MoeModel *m, const uint8_t *base) {
     m->route_norm = (const float *)(base + moe_u32(base + rt + 20));
     m->route_out = (const float *)(base + moe_u32(base + rt + 24));
   }
-  if (m->expert_bits != 3 && m->expert_bits != 4) return -1;
+  if (m->expert_bits < 2 || m->expert_bits > 4) return -1;
   if (m->expert_bytes != 2 * moe_expert_mat_bytes(m, m->ffn, m->dim) + moe_expert_mat_bytes(m, m->dim, m->ffn)) return -1;
   for (int i = 0; i < m->n_pinned; i++) {
     uint32_t idx = moe_u32(base + 128 + 8 * i), off = moe_u32(base + 132 + 8 * i);
@@ -348,6 +384,7 @@ static int moe_state_init(MoeState *s, const MoeModel *m, int ctx_len, void *(*a
   }
   s->matvec = moe_matvec_q4;
   s->matvec3 = moe_matvec_q3;
+  s->matvec2 = moe_matvec_q2;
   return 0;
 }
 
@@ -599,7 +636,7 @@ static void moe_forward_ex(const MoeModel *m, MoeState *s, int token, int pos, i
     }
     for (int i = 0; i < D; i++) s->y[i] = 0;
     float *acc = s->att;                    // free again: an expert's output before weighting
-    MoeMatvec mv = m->expert_bits == 3 ? s->matvec3 : s->matvec;
+    MoeMatvec mv = m->expert_bits == 3 ? s->matvec3 : m->expert_bits == 2 ? s->matvec2 : s->matvec;
     if (m->shared_ffn) {                     // first: it needs nothing from the card
       int Fs = m->shared_ffn;
       const uint8_t *w1 = m->shared[l], *w3 = w1 + moe_expert_mat_bytes(m, Fs, D), *w2 = w3 + moe_expert_mat_bytes(m, Fs, D);
