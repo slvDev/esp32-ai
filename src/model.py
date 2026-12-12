@@ -47,7 +47,16 @@ class Config:
     d_model: int = 128
     n_layers: int = 6
     n_heads: int = 4
+    # Key/value heads. None means one per query head. Fewer, each shared by
+    # n_heads / n_kv_heads query heads (grouped-query attention; 1 is
+    # multi-query), shrink the attention cache that every token reads.
+    n_kv_heads: int | None = None
     ffn_hidden: int = 256
+    # "softmax", or "retention": linear attention with a fixed per-head decay
+    # (RetNet, Sun and others, 2023). Retention keeps a d_head x d_head state per
+    # head instead of a cache that grows with every token, so a token costs the
+    # same at any position. Its dot products have no softmax, so RoPE still works.
+    attn: str = "softmax"
     seq_len: int = 512
     ple_dim: int = 64
     rope_theta: float = 10000.0
@@ -55,6 +64,10 @@ class Config:
     @property
     def head_dim(self):
         return self.d_model // self.n_heads
+
+    @property
+    def kv_heads(self):
+        return self.n_heads if self.n_kv_heads is None else self.n_kv_heads
 
     @property
     def uses_per_layer(self):
@@ -120,19 +133,53 @@ class Attention(nn.Module):
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg
-        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
+        assert cfg.n_heads % cfg.kv_heads == 0, "n_heads must be a multiple of n_kv_heads"
+        self.kv_dim = cfg.kv_heads * cfg.head_dim
+        self.qkv = nn.Linear(cfg.d_model, cfg.d_model + 2 * self.kv_dim, bias=False)
         self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.dropout = 0.0   # on the attention weights, in training only; see set_dropout
+        if cfg.attn == "retention":
+            # RetNet's decays: head h forgets at 2^-(5+h) a token, so the heads span
+            # short to long memory. No softmax means nothing bounds the output's
+            # size, so each head's output is normalised (RetNet's GroupNorm).
+            h = torch.arange(cfg.n_heads, dtype=torch.float32)
+            self.register_buffer("log_decay", torch.log1p(-(2.0 ** (-5.0 - h))), persistent=False)
+            self.head_norm = RMSNorm(cfg.head_dim)
+        elif cfg.attn != "softmax":
+            raise ValueError(f"unknown attn {cfg.attn!r}")
 
     def forward(self, x, cos, sin):
         B, T, C = x.shape
-        H, Dh = self.cfg.n_heads, self.cfg.head_dim
-        q, k, v = self.qkv(x).split(C, dim=2)
+        H, KV, Dh = self.cfg.n_heads, self.cfg.kv_heads, self.cfg.head_dim
+        q, k, v = self.qkv(x).split([C, self.kv_dim, self.kv_dim], dim=2)
         q = q.view(B, T, H, Dh).transpose(1, 2)
-        k = k.view(B, T, H, Dh).transpose(1, 2)
-        v = v.view(B, T, H, Dh).transpose(1, 2)
+        k = k.view(B, T, KV, Dh).transpose(1, 2)
+        v = v.view(B, T, KV, Dh).transpose(1, 2)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        if KV != H:   # query head h reads key/value head h // (H / KV)
+            k = k.repeat_interleave(H // KV, dim=1)
+            v = v.repeat_interleave(H // KV, dim=1)
+        if self.cfg.attn == "retention":
+            o = self.retention(q, k, v)
+        else:
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True,
+                                               dropout_p=self.dropout if self.training else 0.0)
         return self.proj(o.transpose(1, 2).contiguous().view(B, T, C))
+
+
+    def retention(self, q, k, v):
+        """Parallel form, for training: o_t = sum over s <= t of decay^(t-s) (q_t . k_s) v_s.
+
+        The device would run the same sum as a recurrence, with one state per head:
+        S_t = decay * S_{t-1} + k_t v_t^T, o_t = q_t S_t.
+        """
+        T = q.shape[2]
+        t = torch.arange(T, device=q.device)
+        gap = (t[:, None] - t[None, :]).float()
+        D = torch.exp(gap[None] * self.log_decay[:, None, None])
+        D = D.masked_fill(gap[None] < 0, 0.0)
+        w = (q @ k.transpose(-2, -1)) * (q.shape[-1] ** -0.5) * D
+        return self.head_norm(w @ v)
 
 
 class SwiGLU(nn.Module):
@@ -154,6 +201,7 @@ class Block(nn.Module):
         self.attn = Attention(cfg)
         self.ffn_norm = RMSNorm(cfg.d_model)
         self.ffn = SwiGLU(cfg)
+        self.drop = nn.Dropout(0.0)   # on each residual branch; see set_dropout
         if cfg.uses_per_layer:
             # Gemma 4's Gemma4TextDecoderLayer, minus AltUp: squeeze the hidden
             # state to ple_dim, gate it elementwise *by* the per-layer input,
@@ -165,11 +213,11 @@ class Block(nn.Module):
             self.ple_norm = RMSNorm(cfg.d_model)
 
     def forward(self, x, cos, sin, ple=None):
-        x = x + self.attn(self.attn_norm(x), cos, sin)
-        x = x + self.ffn(self.ffn_norm(x))
+        x = x + self.drop(self.attn(self.attn_norm(x), cos, sin))
+        x = x + self.drop(self.ffn(self.ffn_norm(x)))
         if ple is not None:
             g = F.gelu(self.ple_gate(x))
-            x = x + self.ple_norm(self.ple_proj(g * ple))
+            x = x + self.drop(self.ple_norm(self.ple_proj(g * ple)))
         return x
 
 
@@ -221,6 +269,16 @@ class TinyLM(nn.Module):
         cos, sin = build_rope(cfg.seq_len, cfg.head_dim, cfg.rope_theta, "cpu")
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
+
+    def set_dropout(self, p):
+        """Dropout on the attention weights and on every residual branch, in training only.
+
+        Kept out of Config: it has no weights and does not change the exported model, so
+        checkpoints and their shapes stay as they were. 0 (the default) is a no-op.
+        """
+        for block in self.blocks:
+            block.attn.dropout = p
+            block.drop.p = p
 
     def _init(self, m):
         if isinstance(m, nn.Linear):

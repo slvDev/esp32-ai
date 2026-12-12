@@ -24,3 +24,9 @@ videos/
 *.mov
 *.MOV
 *.MP4
+
+# PlatformIO build output
+.pio/
+
+# Unpublished blog drafts
+/drafts/

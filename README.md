@@ -5,6 +5,66 @@
   <a href="https://www.linkedin.com/in/slvdev/">LinkedIn</a>
 </p>
 
+> **About this fork.** This is a fork of [slvDev/esp32-ai](https://github.com/slvDev/esp32-ai)
+> at commit `52ebcbb`, with training options added to `research/tinystories/train.py` and
+> speed-ups added to the runtime, for a set of small on-device apps for the M5Stack CoreS3.
+> Every training option is off by default except `ESP32AI_QAT_STEPS`, which now trains the
+> last 300 steps with 4-bit weights (set it to 0 to train TinyStories exactly as before).
+>
+> | Option | What it does | Used by |
+> |---|---|---|
+> | `ESP32AI_DATA` | Train on another corpus prepared the same way | all |
+> | `ESP32AI_INIT` | Start from a saved checkpoint (same model shape) | all |
+> | `ESP32AI_DEVICE` | Pick the device, such as `cpu` while the GPU is busy | Card Maker |
+> | `ESP32AI_ALIGN_EOT` | Start each training window at the start of a document | all |
+> | `ESP32AI_UL` | Penalise ingredients repeated in a list | recipes |
+> | `ESP32AI_UL_LIST` | Penalise ingredients repeated in lists inside method steps | recipes, cocktails |
+> | `ESP32AI_UL_METHOD`, `ESP32AI_METHOD_WORDS` | Penalise method ingredients the list never mentions | recipes, cocktails |
+> | `ESP32AI_UL_LINES` | Penalise an ingredient line that repeats an earlier one | cocktails |
+> | `ESP32AI_UL_SEQ`, `ESP32AI_UL_SEQ_EVERY` | Penalise repeats in drinks the model writes itself | cocktails |
+> | `ESP32AI_UL_NAMES`, `ESP32AI_CLASSICS` | Penalise a drink named after a classic it doesn't match | cocktails |
+> | `ESP32AI_QAT_STEPS`, `ESP32AI_QAT_GROUP` | Train the last steps (default 300) with weights rounded to 4 bits as the export does | cocktails, Bard Lite |
+> | `--kv-heads` | Share key/value heads across query heads (1 is multi-query attention) | |
+> | `--dropout` | Dropout on attention and residual branches, in training only | |
+> | `--distill-from`, `--distill-alpha`, `--distill-temp` | Learn from a bigger teacher model's outputs too | |
+>
+> `research/tinystories/export.py` gains `--group` and `--table-group`, the number of weights
+> per 4-bit scale (default 128). A model trained without QAT loses less to rounding with
+> `--group 32 --table-group 128`: on Recipe Maker's model, 0.110 nats of held-out loss
+> became 0.087 for 80 KB more flash. A model trained with QAT should export at the group it
+> was trained at (`ESP32AI_QAT_GROUP`, default 128).
+>
+> On the ESP32-S3, `runtime/llm_s3.h` runs the model on the chip's vector instructions, and
+> `runtime/llm.h` gains a quantised attention cache, multi-query attention, a prompt helper
+> and a fast top-k sampler. Together they take Bard Lite's model from 95 to 44 ms per token
+> with no measurable loss in quality, and a model trained with `--kv-heads 1` to 37. How to
+> use them, and what each one gains, is in [`runtime/README.md`](runtime/README.md).
+>
+> For convolutional networks, which run on Espressif's ESP-DL instead, `src/espdl.py` has
+> layers that train with ESP-DL's 8-bit rounding, `conv3`, which splits any 3x3 layer too
+> big for the chip's 32 KB data cache into depthwise and pointwise parts as in MobileNet
+> (28 to 4.6 seconds a butterfly in
+> [esp32-diffusion](https://github.com/justinmclean/esp32-diffusion)), and `export_espdl`,
+> which writes the `.espdl` file through ESP-PPQ (`uv sync --extra espdl`).
+>
+> **TinyMoE: a 100M-parameter model off the SD card.**
+> [`firmware/esp32_tinymoe`](firmware/esp32_tinymoe) runs
+> [TinyMoE-100m-2x8-retrained](https://huggingface.co/FlameF0X/TinyMoE-100m-2x8-retrained),
+> a mixture-of-experts model with about 100M parameters, of which about 34M are used per
+> token, on the CoreS3 at about 2 seconds a token. Its 80 experts live on the microSD card,
+> and a reader on the second core fetches the ones each token needs. The runtime is
+> [`runtime/moe.h`](runtime/moe.h), with ESP32-S3 vector kernels in `runtime/moe_s3.h`; the
+> export and a fine-tune that recovers half the quality lost to rounding are in
+> [`research/tinymoe`](research/tinymoe). The write-up:
+> [Running a 100M-parameter model on a $50 microcontroller, off its SD card](https://dev.to/justinmclean/running-a-100m-parameter-model-on-a-50-microcontroller-off-its-sd-card-4pgh).
+>
+> The apps: [Recipe Maker](https://github.com/justinmclean/esp32-recipe-maker),
+> [Sprite Maker](https://github.com/justinmclean/esp32-sprite-maker),
+> [Card Maker](https://github.com/justinmclean/esp32-card-maker),
+> [Cocktail Maker](https://github.com/justinmclean/esp32-cocktail-maker) and
+> [Bard Lite](https://github.com/justinmclean/esp32-bard-lite). The rest of this README is
+> slvDev's, unchanged.
+
 ![28.9M-parameter LLM running on an ESP32-S3](media/esp32-ple-demo.gif)
 
 This is a 28.9 million parameter language model that generates text on an ESP32-S3
