@@ -30,7 +30,7 @@ import torch.nn.functional as F
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mixtral import (load_safetensors, quant, dequant, quant3, dequant3, quant2, dequant2,  # noqa: E402
+from mixtral import (load_safetensors, quant, dequant, quant3, dequant3, quant2, dequant2, quantt, dequantt,  # noqa: E402
                      clean_wikitext, SKIP_SHARE, EXPERT_BITS)
 
 torch.set_grad_enabled(True)   # mixtral.py turns gradients off for the whole program
@@ -54,6 +54,10 @@ def fq2(w):
     return ste(w, dequant2(*quant2(w.detach())))
 
 
+def fqt(w):
+    return ste(w, dequantt(*quantt(w.detach())))
+
+
 def kv8(t):
     """The board's int8 attention cache (mixtral.kv8), straight-through."""
     s = t.detach().abs().amax(-1, keepdim=True)
@@ -75,7 +79,7 @@ class Net:
         v = self.W[name]
         if not self.board:
             return v
-        return fq3(v) if bits == 3 else fq2(v) if bits == 2 else fq4(v)
+        return fq3(v) if bits == 3 else fq2(v) if bits == 2 else fqt(v) if bits == 1 else fq4(v)
 
     def rms(self, x, w):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * w

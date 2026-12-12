@@ -46,7 +46,7 @@ torch.set_grad_enabled(True)
 
 class DenseNet(Net):
     """Net with one always-run feed-forward block a layer (the converted model). Its weights
-    are rounded to EXPERT_BITS (3, or 2 with TINYMOE_EXPERT_BITS=2 to measure)."""
+    are rounded to EXPERT_BITS (3; 2 with TINYMOE_EXPERT_BITS=2; 1 for ternary)."""
 
     def experts(self, l, h):
         p = f"model.layers.{l}.block_sparse_moe.experts.0."

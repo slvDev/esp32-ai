@@ -15,8 +15,9 @@ import torch
 
 torch.set_grad_enabled(False)
 GROUP = 32                     # weights per scale
-EXPERT_BITS = int(os.environ.get("TINYMOE_EXPERT_BITS", 3))  # the experts' width (3, or 2 to
-                               # try); everything else is 4-bit. The board runs 3 only.
+EXPERT_BITS = int(os.environ.get("TINYMOE_EXPERT_BITS", 3))  # the experts' width: 3, 2, or 1
+                               # for ternary (-1, 0, +1); everything else is 4-bit. The board
+                               # runs 3 and 2.
 SKIP_SHARE = 0.2               # below this share of the routing weight, a 2nd expert is
                                # skipped: on WikiText +0.014 loss, 38% of 2nd experts unread
 
@@ -58,7 +59,8 @@ class Model:
         m.__dict__.update(self.__dict__)
         m.W = {k: (v if v.dim() != 2 or k.endswith("gate.weight") else
                    dequant3(*quant3(v)) if ".experts." in k and EXPERT_BITS == 3 else
-                   dequant2(*quant2(v)) if ".experts." in k and EXPERT_BITS == 2 else dequant(*quant(v)))
+                   dequant2(*quant2(v)) if ".experts." in k and EXPERT_BITS == 2 else
+                   dequantt(*quantt(v)) if ".experts." in k and EXPERT_BITS == 1 else dequant(*quant(v)))
                for k, v in self.W.items()}
         return m
 
@@ -236,6 +238,38 @@ def quant2(w):
 
 
 dequant2 = dequant3                    # the same (code + 0.5) x scale
+
+CLIPST = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2)
+
+
+def quantt(w):
+    """Ternary: code -1, 0 or 1, a weight is code x scale (about 1.6 bits). Weights under half
+    a scale become 0. The scale is the best of several fractions of the group's largest
+    weight. For measuring only: the board has no ternary kernel."""
+    r, c = w.shape
+    assert c % GROUP == 0
+    g = w.reshape(r, c // GROUP, GROUP)
+    amax = g.abs().amax(-1, keepdim=True)
+    best_q = best_s = err = None
+    for clip in CLIPST:
+        s = (amax * clip).to(torch.float16)
+        s[s == 0] = 1
+        sf = s.float()
+        q = torch.clamp(torch.round(g / sf), -1, 1)
+        e = ((q * sf - g) ** 2).sum(-1, keepdim=True)
+        if best_q is None:
+            best_q, best_s, err = q, s, e
+        else:
+            take = e < err
+            best_q = torch.where(take, q, best_q)
+            best_s = torch.where(take, s, best_s)
+            err = torch.minimum(e, err)
+    return best_q.to(torch.int8).reshape(r, c), best_s[..., 0]
+
+
+def dequantt(q, s):
+    r, c = q.shape
+    return (q.reshape(r, c // GROUP, GROUP).float() * s.float()[..., None]).reshape(r, c)
 
 
 def pack3(q, s):
