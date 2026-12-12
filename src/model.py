@@ -52,6 +52,11 @@ class Config:
     # multi-query), shrink the attention cache that every token reads.
     n_kv_heads: int | None = None
     ffn_hidden: int = 256
+    # "softmax", or "retention": linear attention with a fixed per-head decay
+    # (RetNet, Sun and others, 2023). Retention keeps a d_head x d_head state per
+    # head instead of a cache that grows with every token, so a token costs the
+    # same at any position. Its dot products have no softmax, so RoPE still works.
+    attn: str = "softmax"
     seq_len: int = 512
     ple_dim: int = 64
     rope_theta: float = 10000.0
@@ -133,6 +138,15 @@ class Attention(nn.Module):
         self.qkv = nn.Linear(cfg.d_model, cfg.d_model + 2 * self.kv_dim, bias=False)
         self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.dropout = 0.0   # on the attention weights, in training only; see set_dropout
+        if cfg.attn == "retention":
+            # RetNet's decays: head h forgets at 2^-(5+h) a token, so the heads span
+            # short to long memory. No softmax means nothing bounds the output's
+            # size, so each head's output is normalised (RetNet's GroupNorm).
+            h = torch.arange(cfg.n_heads, dtype=torch.float32)
+            self.register_buffer("log_decay", torch.log1p(-(2.0 ** (-5.0 - h))), persistent=False)
+            self.head_norm = RMSNorm(cfg.head_dim)
+        elif cfg.attn != "softmax":
+            raise ValueError(f"unknown attn {cfg.attn!r}")
 
     def forward(self, x, cos, sin):
         B, T, C = x.shape
@@ -145,9 +159,27 @@ class Attention(nn.Module):
         if KV != H:   # query head h reads key/value head h // (H / KV)
             k = k.repeat_interleave(H // KV, dim=1)
             v = v.repeat_interleave(H // KV, dim=1)
-        o = F.scaled_dot_product_attention(q, k, v, is_causal=True,
-                                           dropout_p=self.dropout if self.training else 0.0)
+        if self.cfg.attn == "retention":
+            o = self.retention(q, k, v)
+        else:
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True,
+                                               dropout_p=self.dropout if self.training else 0.0)
         return self.proj(o.transpose(1, 2).contiguous().view(B, T, C))
+
+
+    def retention(self, q, k, v):
+        """Parallel form, for training: o_t = sum over s <= t of decay^(t-s) (q_t . k_s) v_s.
+
+        The device would run the same sum as a recurrence, with one state per head:
+        S_t = decay * S_{t-1} + k_t v_t^T, o_t = q_t S_t.
+        """
+        T = q.shape[2]
+        t = torch.arange(T, device=q.device)
+        gap = (t[:, None] - t[None, :]).float()
+        D = torch.exp(gap[None] * self.log_decay[:, None, None])
+        D = D.masked_fill(gap[None] < 0, 0.0)
+        w = (q @ k.transpose(-2, -1)) * (q.shape[-1] ** -0.5) * D
+        return self.head_norm(w @ v)
 
 
 class SwiGLU(nn.Module):
